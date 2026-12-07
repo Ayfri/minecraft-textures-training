@@ -97,7 +97,7 @@ class FlowTrainer:
     Entraîne le U-Net : tout le dataset vit en VRAM et un step entier (batch, forward, backward, Adam, EMA) est un seul CUDA graph.
 
     Rien dans un step ne revient au CPU : le LR, la décroissance de l'EMA et le compteur de steps sont des tenseurs GPU, la loss
-    s'accumule sur le GPU. Lancés kernel par kernel, les ~3000 lancements d'un step coûtaient 170 ms pour ~50 ms de calcul (mesuré).
+    s'accumule sur le GPU. Lancés kernel par kernel, les milliers de lancements d'un step coûtaient 170 ms pour ~50 ms de calcul (mesuré).
     """
 
     def __init__(self, config: TrainerConfig):
