@@ -104,10 +104,15 @@ def load_dataset(config: TrainerConfig, console: Console) -> tuple[Tensor, list[
         with Image.open(path) as img:
             images.append(np.array(img.convert("RGBA").resize((size, size), Image.Resampling.NEAREST)))
 
-    # Une texture de mod identique pixel pour pixel à une du jeu (43 sur 9142) ferait fuir une texture de validation dans l'entraînement.
-    visible = [np.where(image[..., 3:] > 0, image, 0).tobytes() for image in images]
-    known = set(visible[:vanilla])
-    keep = [i for i, key in enumerate(visible) if i < vanilla or key not in known]
+    # Les doublons au pixel près (transparence ignorée) gonflent le poids d'une image et peuvent faire fuir une texture de validation dans
+    # l'entraînement : 12 dans le jeu (obsidian = enchanting_table_bottom), 190 dans les mods (17 firefly_bottle de couleurs identiques).
+    # Une seule copie reste : celle du jeu avant celle d'un mod, puis le nom le plus court, le plus général. Une texture vide n'apprend rien.
+    groups: dict[bytes, list[int]] = {}
+    for i, image in enumerate(images):
+        if image[..., 3].any():
+            groups.setdefault(np.where(image[..., 3:] > 0, image, 0).tobytes(), []).append(i)
+    keep = sorted(min(group, key=lambda i: (i >= vanilla, len(paths[i].stem))) for group in groups.values())
+    vanilla = sum(1 for i in keep if i < vanilla)
     images, paths = [images[i] for i in keep], [paths[i] for i in keep]
 
     pixels = torch.from_numpy(np.stack(images)).permute(0, 3, 1, 2).float() / 127.5 - 1.0
