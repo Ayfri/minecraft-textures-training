@@ -62,10 +62,15 @@ class TrainerConfig(BaseModel):
     # d'une texture à mémoriser, chaque mot doit porter son sens seul. Sur 100 textures jamais vues, la loss passe de 0.367 à 0.217 (mesuré).
     word_dropout: float = 0.15
 
+    # Cette part des textures sert de validation : sur des textures jamais vues, la loss touche son minimum vers 3000 steps puis remonte
+    # (0.144, puis 0.210 à 7760, mesuré) alors que celle d'entraînement baisse toujours. Le meilleur EMA en validation est gardé, et le run s'arrête après `patience` steps sans mieux.
+    validation: float = 0.05
+    patience: int = 1_500
+
     plain: bool = False
     log_every: int = 50
+    # Les aperçus et la validation tournent ensemble.
     preview_every: int = 200
-    save_every: int = 1_000
 
 def load_dataset(config: TrainerConfig, console: Console) -> tuple[Tensor, list[list[str]]]:
     """Charge les textures en RGBA à la résolution du modèle, avec le texte (dossier + mots du nom) de chacune."""
@@ -114,14 +119,26 @@ class FlowTrainer:
             self.console.print("[red]❌ Aucune image trouvée avec ce filtre ! Vérifie tes dossiers.[/red]")
             sys.exit(1)
 
-        self.vocab = Vocab.build(texts)
+        order = torch.randperm(len(pixels), generator=torch.Generator().manual_seed(0)).tolist()
+        cut = int(len(order) * cfg.validation)
+        val, train = torch.tensor(order[:cut]), torch.tensor(order[cut:])
+        # Le vocabulaire ne vient que de l'entraînement : un mot propre à la validation est ignoré, comme un mot inconnu à l'inférence.
+        self.vocab = Vocab.build([texts[i] for i in train.tolist()])
         text_len = max(map(len, texts))
         self.model_config = ModelConfig(vocab_size=len(self.vocab.words), text_len=text_len)
 
-        self.images = pixels.to(self.device)
-        self.ids = torch.tensor([self.vocab.encode(t, text_len) for t in texts], device=self.device)
+        pixels = pixels.to(self.device)
+        ids = torch.tensor([self.vocab.encode(t, text_len) for t in texts], device=self.device)
+        self.images, self.ids = pixels[train], ids[train]
         self.preview_ids = torch.tensor([self.vocab.encode(Vocab.split(*p), text_len) for p in PREVIEW_PROMPTS], device=self.device)
-        self.console.print(f"✅ {len(self.images)} textures, {len(self.vocab.words)} mots, {self.images.numel() * 4 / 2**20:.1f} Mo en VRAM.")
+
+        # Un seul batch de validation fixe (10 temps x textures de validation, bruit fixe) : deux mesures ne diffèrent que par les poids.
+        times = torch.linspace(0.05, 0.95, 10, device=self.device).repeat_interleave(len(val))
+        x0 = pixels[val].repeat(10, 1, 1, 1)
+        noise = torch.randn(x0.shape, device=self.device, generator=torch.Generator(self.device).manual_seed(0))
+        self.val_inputs = (x0 + times[:, None, None, None] * (noise - x0), times, ids[val].repeat(10, 1))
+        self.val_target = noise - x0
+        self.console.print(f"✅ {len(train)} textures d'entraînement, {len(val)} de validation, {len(self.vocab.words)} mots.")
 
         self.model = FlowUNet(self.model_config).to(self.device)
         self.ema = copy.deepcopy(self.model).requires_grad_(False).eval()
@@ -200,6 +217,11 @@ class FlowTrainer:
         images = to_images(self.sampler(self.preview_ids, generator=generator))
         return images, sheet(images, 8)
 
+    @torch.no_grad()
+    def validate(self) -> float:
+        with torch.autocast("cuda", torch.bfloat16):
+            return F.mse_loss(self.ema(*self.val_inputs).float(), self.val_target).item()
+
     def save(self):
         self.config.output_dir.mkdir(exist_ok=True)
         torch.save(
@@ -220,10 +242,12 @@ class FlowTrainer:
 
         progress = Progress(
             SpinnerColumn(), TextColumn("[progress.description]{task.description}"), BarColumn(), MofNCompleteColumn(),
-            TimeElapsedColumn(), TimeRemainingColumn(), TextColumn("• {task.fields[speed]:.1f} it/s • Loss: [red]{task.fields[loss]:.4f}[/red]"),
+            TimeElapsedColumn(), TimeRemainingColumn(),
+            TextColumn("• {task.fields[speed]:.1f} it/s • Loss: [red]{task.fields[loss]:.4f}[/red] • Val: [green]{task.fields[best]:.4f}[/green] @ {task.fields[best_step]}"),
             console=self.console, expand=True,
         )
-        task = progress.add_task("Cooking textures...", total=cfg.steps, loss=0.0, speed=0.0)
+        best, best_step = math.inf, 0
+        task = progress.add_task("Cooking textures...", total=cfg.steps, loss=0.0, speed=0.0, best=best, best_step=best_step)
         history: list[float] = []
         samples_panel = Panel("", title="Samples", border_style="green")
 
@@ -289,19 +313,26 @@ class FlowTrainer:
 
                     if step % cfg.preview_every == 0:
                         refresh_preview(step)
+                        if (val := self.validate()) < best:
+                            best, best_step = val, step
+                            self.save()
+                        elif step - best_step >= cfg.patience:
+                            total = step
+                        progress.update(task, best=best, best_step=best_step)
+                        if live is None:
+                            logger.info("validation %.4f | best %.4f @ step %d", val, best, best_step)
                     if live is not None:
                         live.update(render(figure))
-
-                if step % cfg.save_every == 0:
-                    self.save()
 
             refresh_preview(step)
             if live is not None:
                 progress.update(task, completed=step, total=step)
                 live.update(render(figure))
 
-        self.save()
-        logger.info("done: %d steps in %.0fs, saved to %s", step, time.perf_counter() - start, cfg.output_dir / "model.pt")
+        if (val := self.validate()) < best:
+            best, best_step = val, step
+            self.save()
+        logger.info("done: %d steps in %.0fs, best validation %.4f @ step %d saved to %s", step, time.perf_counter() - start, best, best_step, cfg.output_dir / "model.pt")
 
 def start_training_wizard():
     console = Console()
