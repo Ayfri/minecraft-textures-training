@@ -2,12 +2,11 @@ import re
 from pathlib import Path
 from uuid import uuid4
 
-import torch
 from rich.console import Console
 from rich.panel import Panel
 from rich.prompt import FloatPrompt, Prompt
 
-from model import FlowUNet, ModelConfig, Sampler, Vocab
+from model import FlowUNet, Sampler, Vocab
 from preview import sheet, to_images
 
 # Hors de ./textures, qui ne contient que les dumps de Minecraft utilisés pour l'entraînement.
@@ -24,11 +23,8 @@ def generate_texture():
         console.print(f"[red]❌ Modèle introuvable : {checkpoint_path}[/red]")
         return
 
-    checkpoint = torch.load(checkpoint_path, weights_only=True)
-    config = ModelConfig(**checkpoint["config"])
-    vocab = Vocab(checkpoint["words"])
-    model = FlowUNet(config).cuda().eval()
-    model.load_state_dict(checkpoint["ema"])
+    model, vocab = FlowUNet.load(checkpoint_path)
+    config = model.config
     sampler = Sampler(model, VARIANTS)
 
     kinds = [k for k in ("block", "item") if k in vocab.index]
@@ -44,11 +40,10 @@ def generate_texture():
         words = Vocab.split(kind, name)
         unknown = [w for w in words if w not in vocab.index]
         if unknown:
-            console.print(f"[yellow]⚠ Mots inconnus, ignorés : {', '.join(unknown)}[/yellow]")
+            console.print(f"[yellow]⚠ Mots jamais vus à l'entraînement, compris par leur seul vecteur : {', '.join(unknown)}[/yellow]")
 
-        ids = torch.tensor([vocab.encode(words, config.text_len)] * VARIANTS, device="cuda")
         console.print(f"Generating {VARIANTS} variants of [italic]{' '.join(words)}[/italic]...")
-        images = to_images(sampler(ids, guidance))
+        images = to_images(sampler(vocab.encode([words] * VARIANTS, config.text_len), guidance))
 
         base_name = f"gen_{re.sub(r'\W+', '_', name)}_{uuid4().hex[:6]}"
         for i, image in enumerate(images):

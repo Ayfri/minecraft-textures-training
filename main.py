@@ -151,21 +151,23 @@ class FlowTrainer:
         order = torch.randperm(vanilla, generator=torch.Generator().manual_seed(0)).tolist()
         cut = int(vanilla * cfg.validation)
         val, train = torch.tensor(order[:cut]), torch.tensor(order[cut:] + list(range(vanilla, len(texts))))
-        # Le vocabulaire ne vient que de l'entraînement : un mot propre à la validation est ignoré, comme un mot inconnu à l'inférence.
-        self.vocab = Vocab.build([texts[i] for i in train.tolist()])
+        # Le vocabulaire ne vient que de l'entraînement : un mot propre à la validation n'a que son vecteur figé, comme un mot inconnu à l'inférence.
+        word_vectors = ModelConfig.model_fields["word_vectors"].default
+        self.vocab = Vocab.build([texts[i] for i in train.tolist()], word_vectors)
         text_len = max(map(len, texts))
-        self.model_config = ModelConfig(vocab_size=len(self.vocab.words), text_len=text_len)
+        self.model_config = ModelConfig(vocab_size=len(self.vocab.words), text_len=text_len, word_vectors=word_vectors, vector_dim=self.vocab.static.dim)
 
         pixels = pixels.to(self.device)
-        ids = torch.tensor([self.vocab.encode(t, text_len) for t in texts], device=self.device)
+        ids, vectors = self.vocab.encode(texts, text_len, self.device)
         self.images, self.ids = pixels[train], ids[train]
-        self.preview_ids = torch.tensor([self.vocab.encode(Vocab.split(*p), text_len) for p in PREVIEW_PROMPTS], device=self.device)
+        self.table = self.vocab.table().to(self.device)
+        self.preview_words = self.vocab.encode([Vocab.split(*p) for p in PREVIEW_PROMPTS], text_len, self.device)
 
         # Un seul batch de validation fixe (10 temps x textures de validation, bruit fixe) : deux mesures ne diffèrent que par les poids.
         times = torch.linspace(0.05, 0.95, 10, device=self.device).repeat_interleave(len(val))
         x0 = pixels[val].repeat(10, 1, 1, 1)
         noise = torch.randn(x0.shape, device=self.device, generator=torch.Generator(self.device).manual_seed(0))
-        self.val_inputs = (x0 + times[:, None, None, None] * (noise - x0), times, ids[val].repeat(10, 1))
+        self.val_inputs = (x0 + times[:, None, None, None] * (noise - x0), times, ids[val].repeat(10, 1), vectors[val].repeat(10, 1, 1))
         self.val_target = noise - x0
         self.console.print(f"✅ {len(train)} textures d'entraînement, {len(val)} de validation, {len(self.vocab.words)} mots.")
 
@@ -214,6 +216,7 @@ class FlowTrainer:
         words = torch.rand(batch, self.ids.shape[1], device=device) < cfg.word_dropout
         words[:, 0] = False
         ids = self.ids[idx].masked_fill(words | (torch.rand(batch, 1, device=device) < cfg.uncond_prob), PAD)
+        vectors = self.table[ids]
 
         # Temps en logit-normal : plus de pas au milieu du chemin, là où la vitesse est la plus dure à prédire.
         t = torch.sigmoid(torch.randn(batch, device=device))
@@ -222,7 +225,7 @@ class FlowTrainer:
 
         self.optimizer.zero_grad(set_to_none=True)
         with torch.autocast("cuda", torch.bfloat16):
-            pred = self.compiled(xt, t, ids)
+            pred = self.compiled(xt, t, ids, vectors)
         loss = F.mse_loss(pred.float(), velocity)
         loss.backward()
         torch.nn.utils.clip_grad_norm_(self.model.parameters(), 1.0)
@@ -243,7 +246,7 @@ class FlowTrainer:
     def preview(self) -> tuple[list[Image.Image], Image.Image]:
         """Les textures suivies, générées par l'EMA avec le même bruit à chaque appel pour que seule la qualité change."""
         generator = torch.Generator(self.device).manual_seed(0)
-        images = to_images(self.sampler(self.preview_ids, generator=generator))
+        images = to_images(self.sampler(self.preview_words, generator=generator))
         return images, sheet(images, 8)
 
     @torch.no_grad()

@@ -116,7 +116,7 @@ function render(generated: Generated, name: string, totalMs: number): void {
     });
   }
   unknown.hidden = generated.unknown.length === 0;
-  unknown.textContent = `Mots inconnus, ignorés : ${generated.unknown.join(", ")}`;
+  unknown.textContent = `Mots jamais vus, devinés par leur sens : ${generated.unknown.join(", ")}`;
   status.classList.remove("error");
   status.textContent = `${generated.ms.toFixed(0)} ms sur le GPU, ${totalMs.toFixed(0)} ms en tout`;
 }

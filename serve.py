@@ -17,7 +17,7 @@ from urllib.parse import parse_qs, urlparse
 
 import torch
 
-from model import FlowUNet, ModelConfig, Sampler, Vocab
+from model import FlowUNet, Sampler
 from preview import to_images
 
 PORT = 8765
@@ -28,20 +28,17 @@ class Generator:
     """Le modèle et son sampler graphé, chargés une fois. Le verrou sérialise les requêtes : le CUDA graph n'a qu'un jeu de buffers."""
 
     def __init__(self, checkpoint_path: Path):
-        checkpoint = torch.load(checkpoint_path, weights_only=True)
-        self.config = ModelConfig(**checkpoint["config"])
-        self.vocab = Vocab(checkpoint["words"])
-        model = FlowUNet(self.config).cuda().eval()
-        model.load_state_dict(checkpoint["ema"])
+        model, self.vocab = FlowUNet.load(checkpoint_path)
+        self.config = model.config
         self.sampler = Sampler(model, len(KINDS) * VARIANTS)
         self.lock = threading.Lock()
 
     def __call__(self, name: str, seed: int, guidance: float) -> dict[str, object]:
         words = [w for w in re.split(r"[\s_]+", name.lower()) if w]
-        ids = torch.tensor([self.vocab.encode([kind, *words], self.config.text_len) for kind in KINDS for _ in range(VARIANTS)], device="cuda")
+        encoded = self.vocab.encode([[kind, *words] for kind in KINDS for _ in range(VARIANTS)], self.config.text_len)
         with self.lock:
             start = time.perf_counter()
-            images = to_images(self.sampler(ids, guidance, torch.Generator("cuda").manual_seed(seed)))
+            images = to_images(self.sampler(encoded, guidance, torch.Generator("cuda").manual_seed(seed)))
             elapsed = (time.perf_counter() - start) * 1000
 
         def encode(index: int) -> str:
