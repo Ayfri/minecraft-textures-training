@@ -28,15 +28,49 @@ const guidanceValue = element<HTMLOutputElement>("#guidance-value");
 const status = element<HTMLSpanElement>("#status");
 const unknown = element<HTMLParagraphElement>("#unknown");
 
+const COPY_SIZE = 512;
+
+/** Agrandit la texture 16x16 sans lissage (pixels nets) et la met dans le presse-papiers en PNG. */
+async function copyUpscaled(image: HTMLImageElement): Promise<void> {
+  const canvas = document.createElement("canvas");
+  canvas.width = canvas.height = COPY_SIZE;
+  const context = canvas.getContext("2d");
+  if (!context) throw new Error("canvas 2D indisponible");
+  context.imageSmoothingEnabled = false;
+  context.drawImage(image, 0, 0, COPY_SIZE, COPY_SIZE);
+  const blob = new Promise<Blob>((resolve, reject) => canvas.toBlob((b) => (b ? resolve(b) : reject(new Error("encodage PNG impossible"))), "image/png"));
+  await navigator.clipboard.write([new ClipboardItem({ "image/png": blob })]);
+}
+
+function copyButton(image: HTMLImageElement): HTMLButtonElement {
+  const button = document.createElement("button");
+  button.type = "button";
+  button.className = "copy";
+  button.textContent = "Copier";
+  button.addEventListener("click", async () => {
+    try {
+      await copyUpscaled(image);
+      button.textContent = "Copié !";
+    } catch {
+      button.textContent = "Échec";
+    }
+    setTimeout(() => (button.textContent = "Copier"), 1200);
+  });
+  return button;
+}
+
 /** Les tuiles sont créées une fois, chaque réponse ne change que leur image : pas de clignotement pendant la frappe. */
 const tiles = Object.fromEntries(KINDS.map((kind) => {
   const row = element<HTMLDivElement>(`#${kind}`);
   return [kind, Array.from({ length: VARIANTS }, () => {
+    const tile = document.createElement("div");
+    tile.className = "tile";
     const link = document.createElement("a");
     const image = document.createElement("img");
     image.alt = "";
     link.append(image);
-    row.append(link);
+    tile.append(link, copyButton(image));
+    row.append(tile);
     return { link, image };
   })];
 })) as Record<Kind, { link: HTMLAnchorElement; image: HTMLImageElement }[]>;

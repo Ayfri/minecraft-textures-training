@@ -136,6 +136,23 @@ h2 {
   visibility: hidden;
 }
 
+.tile {
+  position: relative;
+}
+
+.copy {
+  position: absolute;
+  right: 8px;
+  bottom: 8px;
+  opacity: 0;
+  transition: opacity 0.1s;
+}
+
+.tile:hover .copy,
+.copy:focus-visible {
+  opacity: 1;
+}
+
 footer {
   margin-top: 36px;
 }
