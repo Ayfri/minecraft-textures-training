@@ -1,6 +1,6 @@
 import math
 from itertools import pairwise
-from typing import override
+from typing import cast, override
 
 import torch
 import torch.nn.functional as F
@@ -163,6 +163,19 @@ class FlowUNet(nn.Module):
 
         self.norm_out = nn.GroupNorm(32, cur)
         self.conv_out = nn.Conv2d(cur, config.image_channels, 3, padding=1)
+
+        # La dernière couche de chaque branche résiduelle part à zéro : chaque bloc commence en identité. Sur 100 textures jamais vues,
+        # la loss passe de 0.161 à 0.157 (un seul run, mesuré, donc à la limite du bruit entre deux seeds).
+        last_layers: list[nn.Conv2d | nn.Linear] = [self.conv_out]
+        for module in self.modules():
+            if isinstance(module, ResBlock):
+                last_layers.append(module.conv2)
+            elif isinstance(module, Attention):
+                last_layers.append(module.out)
+            elif isinstance(module, SpatialTransformer):
+                last_layers.append(cast(nn.Linear, module.mlp[2]))
+        for parameter in (p for layer in last_layers for p in layer.parameters()):
+            nn.init.zeros_(parameter)
 
     def time_embedding(self, t: Tensor) -> Tensor:
         half = self.config.channels // 2
