@@ -7,7 +7,7 @@ project-excludes = [
 python-platform = "win32"
 python-version = "3.14.10"
 infer-with-first-use = true
-
+preset = "strict"
 
 [errors]
 missing-import = "error"
