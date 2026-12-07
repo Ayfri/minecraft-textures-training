@@ -140,6 +140,13 @@ class Models:
                 self.chains[ref] = [model, *(self.chain(parent) if isinstance(parent, str) else [])]
         return self.chains[ref]
 
+    def layers(self, ref: str) -> list[str]:
+        """Calques d'un item "generated" dans l'ordre (layer0 dessous), vide pour un modèle à éléments."""
+        return [use.texture for use in sorted(self.uses(ref), key=lambda use: use.tint or 0)] if not self.has_elements(ref) else []
+
+    def has_elements(self, ref: str) -> bool:
+        return any("elements" in model for model in self.chain(ref))
+
     def uses(self, ref: str) -> list[Use]:
         chain = self.chain(ref)
         textures: dict[str, object] = {}
@@ -265,19 +272,48 @@ class Tints:
         r, g, b = cast(tuple[int, int, int], self.grass_map.getpixel((int((1 - temperature) * 255), int((1 - downfall * temperature) * 255))))
         return r << 16 | g << 8 | b
 
+    def color(self, tint: dict[str, object]) -> int | None:
+        """Couleur ARGB d'une source de teinte, None si son alpha est nul : le calque reste invisible tant qu'il n'est pas teint (armure de loup)."""
+        if tint["type"] == "minecraft:grass":
+            argb = self.grass(cast(float, tint["temperature"]), cast(float, tint["downfall"])) | 0xFF000000
+        else:
+            argb = cast(int, tint.get("value", tint.get("default")))
+        return argb & 0xFFFFFF if argb >> 24 & 0xFF else None
+
+    def definitions(self) -> list[tuple[str, str, list[dict[str, object]]]]:
+        """(item, modèle, tints) de chaque définition d'item du jeu, tous modèles confondus (select, condition, composite...)."""
+        return [
+            (Path(path).stem, model, tints)
+            for path in self.jar.namelist() if path.startswith("assets/minecraft/items/") and path.endswith(".json")
+            for model, tints in item_models(json.loads(self.jar.read(path)))
+        ]
+
     def colors(self) -> dict[str, int]:
         """Entrée de jar de la texture -> couleur RGB 0xRRGGBB."""
         out = {texture_entry(texture): color for texture, color in BLOCK_TINTS.items()}
-        for path in (n for n in self.jar.namelist() if n.startswith("assets/minecraft/items/") and n.endswith(".json")):
-            for model, tints in item_models(json.loads(self.jar.read(path))):
-                for use in self.models.uses(model):
-                    if use.tint is None or use.tint >= len(tints):
-                        continue
-                    tint = tints[use.tint]
-                    color = self.grass(cast(float, tint["temperature"]), cast(float, tint["downfall"])) | 0xFF000000 if tint["type"] == "minecraft:grass" else cast(int, tint.get("value", tint.get("default")))
-                    # Alpha nul : le calque est invisible tant qu'il n'est pas teint (ex : la teinture par défaut de l'armure de loup).
-                    if color >> 24 & 0xFF:
-                        out.setdefault(texture_entry(use.texture), color & 0xFFFFFF)
+        for _, model, tints in self.definitions():
+            for use in self.models.uses(model):
+                if use.tint is not None and use.tint < len(tints) and (color := self.color(tints[use.tint])) is not None:
+                    out.setdefault(texture_entry(use.texture), color)
+        return out
+
+    def layered(self) -> dict[str, list[tuple[str, int | None]]]:
+        """
+        Items que le jeu dessine en plusieurs calques superposés : entrée de la texture de l'item -> ses calques (entrée, couleur) de bas en haut.
+        Seul, chaque fichier est faux : "potion" n'est que le flacon vide (le liquide teint est dans potion_overlay), l'armure de cuir perd
+        ses boutons, la flèche trempée est coupée en pointe et en tige. Le modèle de base est celui qui porte le nom de l'item.
+        """
+        out: dict[str, list[tuple[str, int | None]]] = {}
+        for item, model, tints in self.definitions():
+            layers = self.models.layers(model)
+            if qualified(model) != f"minecraft:item/{item}" or len(layers) < 2:
+                continue
+            stack: list[tuple[str, int | None]] = []
+            for i, layer in enumerate(layers):
+                color = self.color(tints[i]) if i < len(tints) else None
+                if i >= len(tints) or color is not None:
+                    stack.append((texture_entry(layer), color))
+            out[texture_entry(f"item/{item}")] = stack
         return out
 
 def item_models(node: object) -> list[tuple[str, list[dict[str, object]]]]:
@@ -288,9 +324,23 @@ def item_models(node: object) -> list[tuple[str, list[dict[str, object]]]]:
         return []
     node = cast(dict[str, object], node)
     found = [found for child in node.values() for found in item_models(child)]
-    if node.get("type") == "minecraft:model" and "tints" in node:
-        found.append((cast(str, node["model"]), cast(list[dict[str, object]], node["tints"])))
+    if node.get("type") == "minecraft:model" and isinstance(model := node.get("model"), str):
+        found.append((model, cast(list[dict[str, object]], node.get("tints", []))))
     return found
+
+def composite(jar: zipfile.ZipFile, layers: list[tuple[str, int | None]]) -> bytes:
+    """Superpose les calques d'un item comme le jeu : chacun teint de sa couleur, la première frame d'un calque animé seulement."""
+    canvas: Image.Image | None = None
+    for entry, color in layers:
+        png = first_frame(jar.read(entry), None, None)
+        if color is not None:
+            png = tint(png, color)
+        with Image.open(io.BytesIO(png)) as img:
+            layer = img.convert("RGBA")
+        canvas = layer if canvas is None else Image.alpha_composite(canvas, layer)
+    out = io.BytesIO()
+    cast(Image.Image, canvas).save(out, "PNG")
+    return out.getvalue()
 
 def tint(png: bytes, color: int) -> bytes:
     """Multiplie le RGB par la couleur, comme le jeu au rendu. L'alpha ne change pas."""
@@ -368,8 +418,17 @@ def extract_version(jar_path: Path, output_dir: Path, clean_only: bool) -> tuple
             n: output_dir / n.removeprefix(TEXTURES_ROOT) for n in jar.namelist()
             if n.startswith(prefixes) and not n.endswith(("/", ".mcmeta")) and not (clean_only and INTERNAL.fullmatch(Path(n).stem))
         }
-        uses = Models([jar]).uses_by_texture({"minecraft"}) if clean_only else {}
-        return extract_jar(jar, targets, Tints(jar).colors(), uses, mod=False)
+        tints = Tints(jar)
+        if not clean_only:
+            return extract_jar(jar, targets, tints.colors(), {}, mod=False)
+        # Un item en plusieurs calques est écrit composé sous son nom, ses calques séparés (liquide de potion, pointe de flèche) disparaissent.
+        layered = tints.layered()
+        for entry in {part for layers in layered.values() for part, _ in layers} | layered.keys():
+            targets.pop(entry, None)
+        written, animated, tinted = extract_jar(jar, targets, tints.colors(), Models([jar]).uses_by_texture({"minecraft"}), mod=False)
+        for entry, layers in layered.items():
+            (output_dir / entry.removeprefix(TEXTURES_ROOT)).write_bytes(composite(jar, layers))
+        return written + len(layered), animated, tinted + len(layered)
 
 def download_mods(slugs: list[str], folder: Path) -> list[Path]:
     """
