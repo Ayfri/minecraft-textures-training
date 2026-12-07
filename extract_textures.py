@@ -51,6 +51,42 @@ BLOCK_TINTS = {
     "block/leaf_litter": DRY_FOLIAGE, "block/water_still": WATER, "block/water_flow": WATER,
 }
 
+# Couleur de chaque effet (MobEffects du jar 26.3, lue au désassembleur) : le jeu teint le liquide d'une potion avec la moyenne des couleurs
+# de ses effets. Il n'existe aucune texture "speed_potion" : elles sont générées pour que le modèle apprenne qu'un effet colore le liquide.
+EFFECT_COLORS = {
+    "speed": 0x33EBFF, "slowness": 0x8BAFE0, "haste": 0xD9C043, "mining_fatigue": 0x4A4217, "strength": 0xFFC700, "instant_health": 0xF82423,
+    "instant_damage": 0xA9656A, "jump_boost": 0xFDFF84, "nausea": 0x551D4A, "regeneration": 0xCD5CAB, "resistance": 0x9146F0,
+    "fire_resistance": 0xFF9900, "water_breathing": 0x98DAC0, "invisibility": 0xF6F6F6, "blindness": 0x1F1F23, "night_vision": 0xC2FF66,
+    "hunger": 0x587653, "weakness": 0x484D48, "poison": 0x87A363, "wither": 0x736156, "health_boost": 0xF87D23, "absorption": 0x2552A5,
+    "saturation": 0xF82423, "glowing": 0x94A061, "levitation": 0xCEFFFF, "luck": 0x59C106, "unluck": 0xC0A44D, "slow_falling": 0xF3CFB9,
+    "conduit_power": 0x1DC2D1, "dolphins_grace": 0x88A3BE, "bad_omen": 0x0B6138, "hero_of_the_village": 0x44FF44, "darkness": 0x292721,
+    "trial_omen": 0x16A6A6, "raid_omen": 0xDE4058, "wind_charged": 0xBDC9FF, "weaving": 0x78695A, "oozing": 0x99FFA3, "infested": 0x8C9B8C,
+    "breath_of_the_nautilus": 0x00FFEE,
+}
+# Potions qu'on peut brasser (Potions du jar 26.3), nommées par leur effet comme on les cherche ("speed" plutôt que "swiftness") : elles
+# existent aussi en splash, persistante et flèche trempée. Les autres effets n'ont qu'une potion, pour en apprendre la couleur sans noyer
+# le dataset sous les flacons (100 textures en tout).
+BREWABLE = {
+    "night_vision": ("night_vision",), "invisibility": ("invisibility",), "jump_boost": ("jump_boost",), "fire_resistance": ("fire_resistance",),
+    "speed": ("speed",), "slowness": ("slowness",), "turtle_master": ("slowness", "resistance"), "water_breathing": ("water_breathing",),
+    "instant_health": ("instant_health",), "instant_damage": ("instant_damage",), "poison": ("poison",), "regeneration": ("regeneration",),
+    "strength": ("strength",), "weakness": ("weakness",), "luck": ("luck",), "slow_falling": ("slow_falling",), "wind_charged": ("wind_charged",),
+    "weaving": ("weaving",), "oozing": ("oozing",), "infested": ("infested",),
+}
+
+def mixed(colors: list[int]) -> int:
+    """Moyenne par canal, comme PotionContents pour une potion à plusieurs effets."""
+    return sum((sum(c >> shift & 0xFF for c in colors) // len(colors)) << shift for shift in (16, 8, 0))
+
+def potion_variants() -> list[tuple[str, str, int]]:
+    """(item de base, nom de la variante, couleur du liquide) de chaque potion et flèche trempée générées."""
+    brewable = [(name, mixed([EFFECT_COLORS[e] for e in effects])) for name, effects in BREWABLE.items()]
+    others = [(name, color) for name, color in EFFECT_COLORS.items() if name not in BREWABLE]
+    return [
+        *((kind, f"{name}_{kind}", color) for kind in ("potion", "splash_potion", "lingering_potion", "tipped_arrow") for name, color in brewable),
+        *(("potion", f"{name}_potion", color) for name, color in others),
+    ]
+
 # Textures de block/ et item/ qui ne sont pas un bloc ou un item complet : fissures de minage, debug, calques posés sur une autre texture,
 # morceaux du bundle ouvert, et les frames d'aiguille de la montre, des boussoles et de la lumière : 144 quasi-doublons (7% du dataset)
 # dont seule la _00 est gardée, comme la première frame des textures animées.
@@ -428,7 +464,11 @@ def extract_version(jar_path: Path, output_dir: Path, clean_only: bool) -> tuple
         written, animated, tinted = extract_jar(jar, targets, tints.colors(), Models([jar]).uses_by_texture({"minecraft"}), mod=False)
         for entry, layers in layered.items():
             (output_dir / entry.removeprefix(TEXTURES_ROOT)).write_bytes(composite(jar, layers))
-        return written + len(layered), animated, tinted + len(layered)
+        variants = potion_variants()
+        for base, name, color in variants:
+            (liquid, _), *rest = layered[texture_entry(f"item/{base}")]
+            (output_dir / "item" / f"{name}.png").write_bytes(composite(jar, [(liquid, color), *rest]))
+        return written + len(layered) + len(variants), animated, tinted + len(layered) + len(variants)
 
 def download_mods(slugs: list[str], folder: Path) -> list[Path]:
     """
