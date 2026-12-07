@@ -164,5 +164,7 @@ footer {
 }
 
 .hint {
+  margin: 10px 0 0;
+  color: var(--muted);
   font-size: 13px;
 }
