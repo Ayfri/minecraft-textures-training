@@ -32,7 +32,6 @@ PREVIEW_PROMPTS = [
     ("block", "diamond_ore"), ("block", "oak_planks"), ("block", "grass_block_side"),
 ]
 PREVIEW_STEPS = 16
-CALIBRATION_STEPS = 200
 
 def timed_logger() -> logging.Logger:
     logger = logging.getLogger("mc-flow")
@@ -178,7 +177,7 @@ class FlowTrainer:
         torch.nn.utils.clip_grad_norm_(self.model.parameters(), 1.0)
         self.optimizer.step()
 
-        # Warmup linéaire puis cosinus vers 10% du LR, sur le nombre total de steps (réajusté après la calibration de la vitesse).
+        # Warmup linéaire puis cosinus vers 10% du LR, sur le nombre total de steps (replanifié à chaque fenêtre de log).
         step = self.step_count
         progress = (step / self.total_steps).clamp(max=1)
         self.lr.copy_(cfg.lr * ((step + 1) / cfg.warmup_steps).clamp(max=1) * (0.1 + 0.45 * (1 + torch.cos(math.pi * progress))))
@@ -257,13 +256,6 @@ class FlowTrainer:
                 self.graph.replay()
                 step += 1
 
-                if step == CALIBRATION_STEPS:
-                    torch.cuda.synchronize()
-                    total = min(cfg.steps, int(budget / ((time.perf_counter() - start) / step)))
-                    self.total_steps.fill_(total)
-                    progress.update(task, total=total)
-                    logger.info("%.1f it/s measured, %d steps planned for the %.1f min budget", step / (time.perf_counter() - start), total, cfg.max_minutes)
-
                 # .item() force une synchronisation GPU : on ne la paie qu'à chaque fenêtre de log.
                 if step % cfg.log_every == 0:
                     history = [*history, self.loss_window.item() / cfg.log_every][-120:]
@@ -271,6 +263,11 @@ class FlowTrainer:
                     now = time.perf_counter()
                     speed = cfg.log_every / (now - window_start)
                     window_start = now
+                    # Replanifié à chaque fenêtre sur la vitesse moyenne depuis le départ, aperçus et sauvegardes compris : une planification unique
+                    # sur les premiers steps arrête le run sur le budget à 91% des steps prévus (7200 sur 7923, mesuré), avant la fin du cosinus.
+                    total = min(cfg.steps, max(step, step + int((budget - (now - start)) * step / (now - start))))
+                    self.total_steps.fill_(total)
+                    progress.update(task, total=total)
 
                     if live is None:
                         logger.info("step %d/%d | loss %.4f | lr %.2e | %.1f it/s | eta %ds", step, total, history[-1], self.lr.item(), speed, (total - step) / speed)
