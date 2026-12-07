@@ -30,6 +30,11 @@ BLOCK_TINTS = {
     "block/leaf_litter": DRY_FOLIAGE, "block/water_still": WATER, "block/water_flow": WATER,
 }
 
+# Textures de block/ et item/ qui ne sont pas un bloc ou un item complet : fissures de minage, debug, calques posés sur une autre texture,
+# morceaux du bundle ouvert, et les frames d'aiguille de la montre, des boussoles et de la lumière : 144 quasi-doublons (7% du dataset)
+# dont seule la _00 est gardée, comme la première frame des textures animées.
+INTERNAL = re.compile(r"destroy_(oit_)?stage_\d|debug2?|.+_overlay|.*bundle_open_(back|front)|(clock|compass|recovery_compass|light)_(0[1-9]|[1-9]\d)")
+
 def version_key(name: str) -> tuple[bool, tuple[int, ...]]:
     """Clé de tri : les releases ("26.3") passent avant les snapshots ("26.3-snapshot-6") et les builds historiques."""
     return re.fullmatch(r"\d+(\.\d+)+", name) is not None, tuple(map(int, re.findall(r"\d+", name)))
@@ -158,7 +163,10 @@ def extract_version(jar_path: Path, output_dir: Path, clean_only: bool) -> tuple
         names = jar.namelist()
         mcmetas = {n for n in names if n.endswith(".mcmeta")}
         # Les jars 26.x contiennent des entrées de dossier ("assets/minecraft/textures/block/") à ignorer.
-        textures = [n for n in names if n.startswith(prefixes) and not n.endswith(("/", ".mcmeta"))]
+        textures = [
+            n for n in names
+            if n.startswith(prefixes) and not n.endswith(("/", ".mcmeta")) and not (clean_only and INTERNAL.fullmatch(Path(n).stem))
+        ]
         colors = Tints(jar).colors()
 
         def extract_one(name: str) -> tuple[bool, bool]:
