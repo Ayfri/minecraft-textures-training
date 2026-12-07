@@ -1,302 +1,305 @@
-import hashlib
-from pathlib import Path
-from typing import override, Literal
+import copy
+import logging
 import math
 import random
 import sys
+import time
+from contextlib import nullcontext
+from importlib.util import find_spec
+from pathlib import Path
+from typing import Literal
 
+import numpy as np
+import plotille
 import torch
 import torch.nn.functional as F
-from accelerate import Accelerator
-from diffusers import AutoencoderKL, DDPMScheduler, UNet2DConditionModel
-from peft import LoraConfig, get_peft_model
 from PIL import Image
 from pydantic import BaseModel, DirectoryPath
-from rich.console import Console
-from rich.progress import (
-    BarColumn, Progress, SpinnerColumn, TextColumn,
-    TimeRemainingColumn, MofNCompleteColumn, track
-)
+from rich.console import Console, Group
 from rich.live import Live
-from rich.layout import Layout
 from rich.panel import Panel
+from rich.progress import BarColumn, MofNCompleteColumn, Progress, SpinnerColumn, TextColumn, TimeElapsedColumn, TimeRemainingColumn
 from rich.prompt import Prompt
-import plotille
-from transformers import CLIPTextModel, CLIPTokenizer, CLIPTextModelWithProjection
-import bitsandbytes as bnb
-import numpy as np
+from torch import Tensor
 
-# On importe ton script d'extraction
-try:
-    from extract_textures import extract_mc_textures, version_key
-except ImportError:
-    print("❌ Erreur: 'extract_textures.py' introuvable. Assure-toi qu'il est dans le même dossier.")
-    sys.exit(1)
+from extract_textures import extract_mc_textures, version_key
+from model import PAD, FlowUNet, ModelConfig, Vocab, sample
+from preview import sheet, terminal_view, to_images
 
-# --- CONFIGURATION SPEEDRUN (45 min max) ---
+# Les textures suivies pendant l'entraînement : "emerald_pickaxe" n'existe pas dans le jeu, c'est le test de composition (mots connus, assemblage nouveau).
+PREVIEW_PROMPTS = [
+    ("item", "diamond_sword"), ("item", "golden_apple"), ("item", "emerald_pickaxe"),
+    ("block", "diamond_ore"), ("block", "oak_planks"), ("block", "grass_block_side"),
+]
+PREVIEW_STEPS = 16
+CALIBRATION_STEPS = 200
+
+def timed_logger() -> logging.Logger:
+    logger = logging.getLogger("mc-flow")
+    if not logger.handlers:
+        handler = logging.StreamHandler(sys.stdout)
+        handler.setFormatter(logging.Formatter("%(asctime)s.%(msecs)03d | %(message)s", "%H:%M:%S"))
+        logger.addHandler(handler)
+        logger.setLevel(logging.INFO)
+    return logger
+
 class TrainerConfig(BaseModel):
-    model_id: str = "stabilityai/stable-diffusion-xl-base-1.0"
     data_dir: DirectoryPath
-    output_dir: Path = Path("./output_lora")
+    output_dir: Path = Path("./output")
 
-    # Options de filtrage
     texture_filter: Literal["block", "item", "all"] = "all"
-
-    # RETOUR 512px : Indispensable pour la vitesse.
-    # On compense la perte de netteté par le Dataset (Resize Nearest)
-    resolution: int = 512
-
-    # LR un peu plus agressif car on fait moins de steps
-    lr: float = 1e-4
-
-    # DRASTIQUEMENT MOINS D'EPOCHS
-    # 5 epochs suffisent LARGEMENT pour que le modèle apprenne "épée" et "pioche"
-    epochs: int = 5
-
-    # BATCH SIZE : On remplit la VRAM
-    # Si ça crash (OOM), baisse à 4.
-    train_batch_size: int = 8
-
-    # On garde le cache rapide
-    cache_batch_size: int = 16
-
-    grad_accumulation: int = 1
-
-    # RANK : 16 est un bon compromis Vitesse/Qualité
-    lora_rank: int = 16
-    lora_alpha: int = 16
-
-    trigger_prefix: str = "mc_"
-    cache_latents: bool = True
-    cache_to_disk: bool = True
-
+    debug_images: int = 200
     debug_mode: bool = False
 
-class MCTextureDataset(torch.utils.data.Dataset):
-    def __init__(self, config: TrainerConfig):
-        self.config = config
-        self.images: list[Path] = []
+    # Plafond de durée : le nombre de steps est déduit de la vitesse mesurée, `steps` n'est qu'un maximum.
+    max_minutes: float = 5.0
+    steps: int = 20_000
+    batch_size: int = 128
+    lr: float = 5e-4
+    warmup_steps: int = 300
+    ema_decay: float = 0.999
+    # Une condition sur dix est vidée pour apprendre aussi le cas "sans texte", requis par le classifier-free guidance.
+    uncond_prob: float = 0.1
 
-        if config.texture_filter == "all":
-            target_folders = ["block", "item"]
-        else:
-            target_folders = [config.texture_filter]
+    plain: bool = False
+    log_every: int = 50
+    preview_every: int = 200
+    save_every: int = 1_000
 
-        print(f"📂 Scanning folders: {target_folders} in {config.data_dir.name}...")
+def load_dataset(config: TrainerConfig, console: Console) -> tuple[Tensor, list[list[str]]]:
+    """Charge les textures en RGBA à la résolution du modèle, avec le texte (dossier + mots du nom) de chacune."""
+    folders = ["block", "item"] if config.texture_filter == "all" else [config.texture_filter]
+    paths = sorted(p for folder in folders for p in (config.data_dir / folder).glob("*.png"))
 
-        for folder in target_folders:
-            self.images.extend((config.data_dir / folder).glob("*.png"))
+    if not paths and config.texture_filter == "all":
+        paths = sorted(config.data_dir.rglob("*.png"))
 
-        if not self.images and config.texture_filter == "all":
-            self.images = list(config.data_dir.rglob("*.png"))
+    if config.debug_mode and len(paths) > config.debug_images:
+        random.Random(0).shuffle(paths)
+        paths = paths[:config.debug_images]
+        console.print(f"⚡ DEBUG MODE: dataset réduit à {len(paths)} images.")
 
-        # Ordre et sous-échantillon debug déterministes : ils entrent dans la clé du cache de latents.
-        self.images = sorted(p for p in self.images if p.is_file())
+    size = ModelConfig.model_fields["size"].default
+    images = []
+    for path in paths:
+        with Image.open(path) as img:
+            images.append(np.array(img.convert("RGBA").resize((size, size), Image.Resampling.NEAREST)))
 
-        if config.debug_mode and len(self.images) > 200:
-            random.Random(0).shuffle(self.images)
-            self.images = self.images[:200]
-            print(f"⚡ DEBUG MODE: Dataset réduit à {len(self.images)} images.")
+    pixels = torch.from_numpy(np.stack(images)).permute(0, 3, 1, 2).float() / 127.5 - 1.0
+    # L'alpha est binaire (un pixel est présent ou non), et la couleur d'un pixel transparent est du bruit dans les PNG : on la neutralise.
+    opaque = (pixels[:, 3:] > 0).float()
+    pixels = torch.cat([pixels[:, :3] * opaque, opaque * 2 - 1], dim=1)
 
-        print(f"✅ Found {len(self.images)} images for training.")
+    return pixels, [Vocab.split(p.parent.name, p.stem) for p in paths]
 
-    def __len__(self) -> int:
-        return len(self.images)
+class FlowTrainer:
+    """
+    Entraîne le U-Net : tout le dataset vit en VRAM et un step entier (batch, forward, backward, Adam, EMA) est un seul CUDA graph.
 
-    def process_image(self, path: Path) -> torch.Tensor:
-        img = Image.open(path).convert("RGBA")
-        bg = Image.new("RGBA", img.size, (255, 255, 255))
-        img = Image.alpha_composite(bg, img).convert("RGB")
-        img = img.resize((self.config.resolution, self.config.resolution), Image.Resampling.NEAREST)
-        t = torch.from_numpy(np.array(img)).permute(2, 0, 1).float()
-        return (t / 127.5) - 1.0
+    Rien dans un step ne revient au CPU : le LR, la décroissance de l'EMA et le compteur de steps sont des tenseurs GPU, la loss
+    s'accumule sur le GPU. Lancés kernel par kernel, les ~3000 lancements d'un step coûtaient 170 ms pour ~50 ms de calcul (mesuré).
+    """
 
-    @override
-    def __getitem__(self, idx: int) -> tuple[torch.Tensor, str]:
-        img_path = self.images[idx]
-        pixel_values = self.process_image(img_path)
-
-        trigger = f"{self.config.trigger_prefix}{img_path.stem}"
-        type_prompt = "block" if img_path.parent.name == "block" else "item"
-
-        caption = f"{trigger}, pixel art, minecraft {type_prompt}, flat texture"
-        return pixel_values, caption
-
-class CachedMCTextureDataset(torch.utils.data.Dataset):
-    def __init__(self, latents: torch.Tensor, encoder_hidden_states: torch.Tensor, pooled_prompt_embeds: torch.Tensor):
-        self.latents = latents
-        self.encoder_hidden_states = encoder_hidden_states
-        self.pooled_prompt_embeds = pooled_prompt_embeds
-
-    def __len__(self) -> int:
-        return len(self.latents)
-
-    def __getitem__(self, idx: int) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
-        return self.latents[idx], self.encoder_hidden_states[idx], self.pooled_prompt_embeds[idx]
-
-class LoRATrainer:
     def __init__(self, config: TrainerConfig):
         self.config = config
         self.console = Console()
-        self.accelerator = Accelerator(mixed_precision="fp16", gradient_accumulation_steps=config.grad_accumulation)
-
-    def encode_dataset(self, base_dataset: MCTextureDataset) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
-        """Encode toutes les images (VAE) et leurs captions (2 text encoders SDXL), puis libère ces modèles."""
-        model_id, device = self.config.model_id, self.accelerator.device
-        tokenizer = CLIPTokenizer.from_pretrained(model_id, subfolder="tokenizer")
-        tokenizer_2 = CLIPTokenizer.from_pretrained(model_id, subfolder="tokenizer_2")
-        text_encoder = CLIPTextModel.from_pretrained(model_id, subfolder="text_encoder", dtype=torch.float16, variant="fp16").to(device)
-        text_encoder_2 = CLIPTextModelWithProjection.from_pretrained(model_id, subfolder="text_encoder_2", dtype=torch.float16, variant="fp16").to(device)
-        vae = AutoencoderKL.from_pretrained(model_id, subfolder="vae", dtype=torch.float32).to(device)
-
-        cache_loader = torch.utils.data.DataLoader(
-            base_dataset,
-            batch_size=self.config.cache_batch_size,
-            shuffle=False,
-            num_workers=4
-        )
-
-        all_latents, all_hidden_states, all_pooled = [], [], []
-
-        with torch.no_grad():
-            for batch_pixels, batch_captions in track(cache_loader, description="Encoding..."):
-                batch_pixels = batch_pixels.to(device=vae.device, dtype=vae.dtype)
-                latents = vae.encode(batch_pixels).latent_dist.sample() * vae.config.scaling_factor
-                all_latents.append(latents.cpu().to(dtype=torch.float16))
-
-                inputs_1 = tokenizer(batch_captions, padding="max_length", max_length=77, truncation=True, return_tensors="pt").to(device)
-                inputs_2 = tokenizer_2(batch_captions, padding="max_length", max_length=77, truncation=True, return_tensors="pt").to(device)
-
-                prompt_embeds_1 = text_encoder(inputs_1.input_ids, output_hidden_states=True).hidden_states[-2]
-                prompt_embeds_2_out = text_encoder_2(inputs_2.input_ids, output_hidden_states=True)
-                pooled = prompt_embeds_2_out.text_embeds
-                prompt_embeds_2 = prompt_embeds_2_out.hidden_states[-2]
-                hidden_states = torch.cat([prompt_embeds_1, prompt_embeds_2], dim=-1)
-
-                all_hidden_states.append(hidden_states.cpu().to(dtype=torch.float16))
-                all_pooled.append(pooled.cpu().to(dtype=torch.float16))
-
-        del vae, text_encoder, text_encoder_2
-        torch.cuda.empty_cache()
-
-        return torch.cat(all_latents), torch.cat(all_hidden_states), torch.cat(all_pooled)
+        self.device = torch.device("cuda")
+        torch.set_float32_matmul_precision("high")
 
     def setup(self):
-        base_dataset = MCTextureDataset(self.config)
-
-        if len(base_dataset) == 0:
+        cfg = self.config
+        pixels, texts = load_dataset(cfg, self.console)
+        if not len(pixels):
             self.console.print("[red]❌ Aucune image trouvée avec ce filtre ! Vérifie tes dossiers.[/red]")
             sys.exit(1)
 
-        self.unet = UNet2DConditionModel.from_pretrained(self.config.model_id, subfolder="unet", dtype=torch.float16, variant="fp16")
-        self.noise_scheduler = DDPMScheduler.from_pretrained(self.config.model_id, subfolder="scheduler")
+        self.vocab = Vocab.build(texts)
+        text_len = max(map(len, texts))
+        self.model_config = ModelConfig(vocab_size=len(self.vocab.words), text_len=text_len)
 
-        # La clé couvre la liste exacte des images : changer de version Minecraft, de filtre ou ré-extraire ne réutilise pas un vieux cache.
-        cache_key = "|".join([self.config.model_id, str(self.config.resolution), self.config.trigger_prefix, *map(str, base_dataset.images)])
-        cache_file = Path(f"./.cache/turbo_final_{hashlib.md5(cache_key.encode()).hexdigest()}.pt")
+        self.images = pixels.to(self.device)
+        self.ids = torch.tensor([self.vocab.encode(t, text_len) for t in texts], device=self.device)
+        self.preview_ids = torch.tensor([self.vocab.encode(Vocab.split(*p), text_len) for p in PREVIEW_PROMPTS], device=self.device)
+        self.console.print(f"✅ {len(self.images)} textures, {len(self.vocab.words)} mots, {self.images.numel() * 4 / 2**20:.1f} Mo en VRAM.")
 
-        if self.config.cache_latents and self.config.cache_to_disk and cache_file.exists():
-            self.console.print(f"[bold green]📦 Loading Cache ({self.config.texture_filter})...[/bold green]")
-            cached_data = torch.load(cache_file, weights_only=True)
-            latents, hidden_states, pooled = cached_data["latents"], cached_data["hidden_states"], cached_data["pooled"]
-        else:
-            self.console.print(f"[bold yellow]⚡ Encoding {self.config.texture_filter} textures...[/bold yellow]")
-            latents, hidden_states, pooled = self.encode_dataset(base_dataset)
+        self.model = FlowUNet(self.model_config).to(self.device)
+        self.ema = copy.deepcopy(self.model).requires_grad_(False)
+        # detach() partage le stockage : les listes pour les opérations fusionnées sont construites une seule fois.
+        self.model_params = [p.detach() for p in self.model.parameters()]
+        self.ema_params = [p.detach() for p in self.ema.parameters()]
 
-            if self.config.cache_to_disk:
-                cache_file.parent.mkdir(exist_ok=True)
-                torch.save({"latents": latents, "hidden_states": hidden_states, "pooled": pooled}, cache_file)
+        # Un LR en tenseur plus un Adam capturable : le LR change à chaque step sans quitter le graph.
+        self.lr = torch.tensor(cfg.lr, device=self.device)
+        self.optimizer = torch.optim.AdamW(self.model.parameters(), lr=self.lr, weight_decay=0.01, fused=True, capturable=True)
+        self.step_count = torch.zeros((), device=self.device)
+        self.total_steps = torch.tensor(float(cfg.steps), device=self.device)
+        self.loss_window = torch.zeros((), device=self.device)
 
-        dataset = CachedMCTextureDataset(latents, hidden_states, pooled)
+        has_triton = find_spec("triton") is not None
+        # Triton génère les kernels fusionnés d'inductor (sur Windows : le paquet triton-windows).
+        self.compiled = torch.compile(self.model, dynamic=False) if has_triton else self.model
+        params = sum(p.numel() for p in self.model.parameters()) / 1e6
+        self.console.print(f"🧠 U-Net {params:.1f}M params, {'torch.compile (triton)' if has_triton else 'eager (triton absent)'} + CUDA graph.")
 
-        self.unet.enable_gradient_checkpointing()
-        self.unet.requires_grad_(False)
+        with self.console.status("Compilation et capture du graph (la première fois seulement, ensuite le cache d'inductor sert)..."):
+            self.capture()
 
-        lora_conf = LoraConfig(r=self.config.lora_rank, lora_alpha=self.config.lora_alpha, target_modules=["to_k", "to_q", "to_v", "to_out.0"])
-        self.unet = get_peft_model(self.unet, lora_conf)
-        self.optimizer = bnb.optim.AdamW8bit(self.unet.parameters(), lr=self.config.lr)
+    def capture(self):
+        """Les trois premiers steps tournent sur un stream annexe (alloue les gradients, compile), le quatrième est capturé."""
+        warmup = torch.cuda.Stream()
+        warmup.wait_stream(torch.cuda.current_stream())
+        with torch.cuda.stream(warmup):
+            for _ in range(3):
+                self.step()
+        torch.cuda.current_stream().wait_stream(warmup)
 
-        self.train_dataloader = torch.utils.data.DataLoader(dataset, batch_size=self.config.train_batch_size, shuffle=True)
-        self.unet, self.optimizer, self.train_dataloader = self.accelerator.prepare(self.unet, self.optimizer, self.train_dataloader)
+        self.graph = torch.cuda.CUDAGraph()
+        with torch.cuda.graph(self.graph):
+            self.step()
+        self.loss_window.zero_()
+
+    def step(self):
+        cfg = self.config
+        device, batch = self.device, cfg.batch_size
+        idx = torch.randint(len(self.images), (batch,), device=device)
+        x0 = self.images[idx]
+        ids = self.ids[idx].masked_fill((torch.rand(batch, device=device) < cfg.uncond_prob)[:, None], PAD)
+
+        # Temps en logit-normal : plus de pas au milieu du chemin, là où la vitesse est la plus dure à prédire.
+        t = torch.sigmoid(torch.randn(batch, device=device))
+        velocity = torch.randn_like(x0) - x0
+        xt = x0 + t[:, None, None, None] * velocity
+
+        self.optimizer.zero_grad(set_to_none=True)
+        with torch.autocast("cuda", torch.bfloat16):
+            pred = self.compiled(xt, t, ids)
+        loss = F.mse_loss(pred.float(), velocity)
+        loss.backward()
+        torch.nn.utils.clip_grad_norm_(self.model.parameters(), 1.0)
+        self.optimizer.step()
+
+        # Warmup linéaire puis cosinus vers 10% du LR, sur le nombre total de steps (réajusté après la calibration de la vitesse).
+        step = self.step_count
+        progress = (step / self.total_steps).clamp(max=1)
+        self.lr.copy_(cfg.lr * ((step + 1) / cfg.warmup_steps).clamp(max=1) * (0.1 + 0.45 * (1 + torch.cos(math.pi * progress))))
+
+        decay = ((1 + step) / (10 + step)).clamp(max=cfg.ema_decay)
+        torch._foreach_mul_(self.ema_params, decay)
+        torch._foreach_add_(self.ema_params, torch._foreach_mul(self.model_params, 1 - decay))
+
+        self.step_count += 1
+        self.loss_window += loss.detach()
+
+    def preview(self) -> tuple[list[Image.Image], Image.Image]:
+        """Les textures suivies, générées par l'EMA avec le même bruit à chaque appel pour que seule la qualité change."""
+        generator = torch.Generator(self.device).manual_seed(0)
+        images = to_images(sample(self.ema.eval(), self.preview_ids, steps=PREVIEW_STEPS, generator=generator))
+        return images, sheet(images, 8)
+
+    def save(self):
+        self.config.output_dir.mkdir(exist_ok=True)
+        torch.save(
+            {"config": self.model_config.model_dump(), "words": self.vocab.words, "ema": self.ema.state_dict()},
+            self.config.output_dir / "model.pt",
+        )
 
     def train(self):
         self.setup()
-        self.console.print(f"[bold green]🚀 Training ({self.config.texture_filter}) started![/bold green]")
-
-        loss_history = []
-        max_history = 60
+        cfg = self.config
+        # Sans terminal interactif (pipe, CI, plain=True) pas de Live : une ligne horodatée tous les log_every steps.
+        plain = cfg.plain or not self.console.is_terminal
+        logger = timed_logger()
+        labels = [name for _, name in PREVIEW_PROMPTS]
+        preview_dir = cfg.output_dir / "previews"
+        preview_dir.mkdir(parents=True, exist_ok=True)
+        evolution: list[Image.Image] = []
 
         progress = Progress(
-            SpinnerColumn(),
-            TextColumn("[progress.description]{task.description}"),
-            BarColumn(),
-            MofNCompleteColumn(),
-            TimeRemainingColumn(),
-            TextColumn("• Loss: [red]{task.fields[loss]:.4f}[/red]"),
-            console=self.console,
-            expand=True
+            SpinnerColumn(), TextColumn("[progress.description]{task.description}"), BarColumn(), MofNCompleteColumn(),
+            TimeElapsedColumn(), TimeRemainingColumn(), TextColumn("• {task.fields[speed]:.1f} it/s • Loss: [red]{task.fields[loss]:.4f}[/red]"),
+            console=self.console, expand=True,
         )
+        task = progress.add_task("Cooking textures...", total=cfg.steps, loss=0.0, speed=0.0)
+        history: list[float] = []
+        samples_panel = Panel("", title="Samples", border_style="green")
 
-        layout = Layout()
-        layout.split_column(
-            Layout(name="graph", size=15),
-            Layout(name="progress", size=3)
-        )
+        def refresh_preview(step: int):
+            nonlocal samples_panel
+            images, latest = self.preview()
+            latest.save(preview_dir / "latest.png")
+            evolution.append(latest)
+            # Une ligne par aperçu, de haut en bas : la progression de l'entraînement se lit d'un coup d'oeil.
+            board = Image.new("RGBA", (latest.width, latest.height * len(evolution)))
+            for i, row in enumerate(evolution):
+                board.paste(row, (0, i * latest.height))
+            board.save(preview_dir / "evolution.png")
+            if plain:
+                logger.info("preview step %d -> %s", step, preview_dir / "latest.png")
+            else:
+                samples_panel = Panel(terminal_view(images, labels), title=f"Samples @ step {step}", border_style="green")
 
-        total_steps = self.config.epochs * len(self.train_dataloader)
-        task = progress.add_task("Cooking textures...", total=total_steps, loss=0.0)
+        def render(figure: str):
+            return Group(Panel(figure, title="Loss Evolution", border_style="blue"), samples_panel, progress)
 
-        resolution = self.config.resolution
-        # SDXL micro-conditioning : (taille d'origine, crop, taille cible), identique pour toutes les images.
-        time_ids = [resolution, resolution, 0, 0, resolution, resolution]
+        logger.info("training started, previews in %s", preview_dir.resolve())
+        refresh_preview(0)
 
-        with Live(layout, console=self.console, refresh_per_second=4) as live:
-            for epoch in range(self.config.epochs):
-                self.unet.train()
-                for step, batch in enumerate(self.train_dataloader):
-                    with self.accelerator.accumulate(self.unet):
-                        latents, encoder_hidden_states, pooled_prompt_embeds = batch
-                        latents = latents.to(self.accelerator.device, dtype=self.unet.dtype)
-                        encoder_hidden_states = encoder_hidden_states.to(self.accelerator.device, dtype=self.unet.dtype)
-                        pooled_prompt_embeds = pooled_prompt_embeds.to(self.accelerator.device, dtype=self.unet.dtype)
+        figure = ""
+        total = cfg.steps
+        budget = cfg.max_minutes * 60
+        step = 0
+        with nullcontext() if plain else Live(render(""), console=self.console, refresh_per_second=4) as live:
+            self.graph.replay()
+            torch.cuda.synchronize()
+            start = window_start = time.perf_counter()
 
-                        noise = torch.randn_like(latents)
-                        timesteps = torch.randint(0, self.noise_scheduler.config.num_train_timesteps, (latents.shape[0],), device=latents.device).long()
-                        noisy_latents = self.noise_scheduler.add_noise(latents, noise, timesteps)
+            while step < total and time.perf_counter() - start < budget:
+                self.graph.replay()
+                step += 1
 
-                        add_time_ids = torch.tensor([time_ids], device=latents.device, dtype=latents.dtype).repeat(latents.shape[0], 1)
-                        added_cond_kwargs = {"text_embeds": pooled_prompt_embeds, "time_ids": add_time_ids}
+                if step == CALIBRATION_STEPS:
+                    torch.cuda.synchronize()
+                    total = min(cfg.steps, int(budget / ((time.perf_counter() - start) / step)))
+                    self.total_steps.fill_(total)
+                    progress.update(task, total=total)
+                    logger.info("%.1f it/s measured, %d steps planned for the %.1f min budget", step / (time.perf_counter() - start), total, cfg.max_minutes)
 
-                        model_pred = self.unet(noisy_latents, timesteps, encoder_hidden_states, added_cond_kwargs=added_cond_kwargs).sample
-                        loss = F.mse_loss(model_pred.float(), noise.float(), reduction="mean")
+                # .item() force une synchronisation GPU : on ne la paie qu'à chaque fenêtre de log.
+                if step % cfg.log_every == 0:
+                    history = [*history, self.loss_window.item() / cfg.log_every][-120:]
+                    self.loss_window.zero_()
+                    now = time.perf_counter()
+                    speed = cfg.log_every / (now - window_start)
+                    window_start = now
 
-                        self.accelerator.backward(loss)
-                        self.optimizer.step()
-                        self.optimizer.zero_grad()
-
-                        current_loss = loss.item()
-                        loss_history.append(current_loss)
-                        if len(loss_history) > max_history: loss_history.pop(0)
-
-                        progress.update(task, advance=1, loss=current_loss)
-
-                        y_max = math.ceil(max(loss_history) * 100) / 100 if loss_history else 0.1
+                    if live is None:
+                        logger.info("step %d/%d | loss %.4f | lr %.2e | %.1f it/s | eta %ds", step, total, history[-1], self.lr.item(), speed, (total - step) / speed)
+                    else:
+                        progress.update(task, completed=step, loss=history[-1], speed=speed)
                         fig = plotille.Figure()
-                        fig.width = 120
-                        fig.height = 10
-                        fig.x_label = "Steps"
-                        fig.y_label = "Loss"
-                        fig.set_x_limits(min_=0, max_=max_history)
-                        fig.set_y_limits(min_=0, max_=y_max)
-                        fig.color_mode = 'byte'
-                        fig.plot(list(range(len(loss_history))), loss_history, lc=208)
+                        fig.width, fig.height = 120, 8
+                        fig.x_label, fig.y_label = f"Steps (x{cfg.log_every})", "Loss"
+                        fig.set_x_limits(min_=0, max_=len(history))
+                        fig.set_y_limits(min_=0, max_=math.ceil(max(history) * 100) / 100)
+                        fig.color_mode = "byte"
+                        fig.plot(range(len(history)), history, lc=208)
+                        figure = fig.show()
 
-                        layout["graph"].update(Panel(fig.show(), title=f"Loss Evolution (Max: {y_max})", border_style="blue"))
-                        layout["progress"].update(progress)
+                    if step % cfg.preview_every == 0:
+                        refresh_preview(step)
+                    if live is not None:
+                        live.update(render(figure))
 
-        self.config.output_dir.mkdir(exist_ok=True)
-        self.accelerator.unwrap_model(self.unet).save_pretrained(self.config.output_dir)
-        self.console.print(f"[bold cyan]✨ Done! Saved to {self.config.output_dir}[/bold cyan]")
+                if step % cfg.save_every == 0:
+                    self.save()
+
+            refresh_preview(step)
+            if live is not None:
+                progress.update(task, completed=step, total=step)
+                live.update(render(figure))
+
+        self.save()
+        logger.info("done: %d steps in %.0fs, saved to %s", step, time.perf_counter() - start, cfg.output_dir / "model.pt")
 
 def start_training_wizard():
     console = Console()
@@ -311,28 +314,25 @@ def start_training_wizard():
     version = Prompt.ask("Sur quelle version ?", choices=texture_dirs, default=texture_dirs[0])
 
     filter_choice = Prompt.ask("Type de textures ?", choices=["blocks", "items", "tout"], default="tout")
-    filter_map = {"blocks": "block", "items": "item", "tout": "all"}
+    filter_map: dict[str, Literal["block", "item", "all"]] = {"blocks": "block", "items": "item", "tout": "all"}
 
     debug = Prompt.ask("Mode Debug (Max 200 images, ultra rapide) ?", choices=["y", "n"], default="n") == "y"
 
-    conf = TrainerConfig(
+    FlowTrainer(TrainerConfig(
         data_dir=base_dir / version,
         debug_mode=debug,
-        texture_filter=filter_map[filter_choice]
-    )
-
-    trainer = LoRATrainer(conf)
-    trainer.train()
+        texture_filter=filter_map[filter_choice],
+    )).train()
 
 if __name__ == "__main__":
     console = Console()
     console.print(Panel.fit(
-        "[bold cyan]Minecraft Texture Training Launcher (Ultimate)[/bold cyan]",
+        "[bold cyan]Minecraft Texture Training Launcher (Flow Matching)[/bold cyan]",
         border_style="blue"
     ))
 
     console.print("[bold blue]1.[/bold blue] Extraire les textures")
-    console.print("[bold blue]2.[/bold blue] Lancer l'entraînement LoRA")
+    console.print("[bold blue]2.[/bold blue] Lancer l'entraînement du U-Net")
     console.print("[bold blue]3.[/bold blue] Les deux (Enchaîner)")
     console.print("[bold blue]q.[/bold blue] Quitter")
     console.print("")
