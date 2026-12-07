@@ -31,6 +31,7 @@ MOD_TEXTURES = MODS_DIR / "textures"
 MOD_TEXTURE = re.compile(r"assets/([a-z0-9_-][a-z0-9_.-]*)/textures/(block|item)/([a-z0-9_-][a-z0-9_.-]*)\.png")
 # Familles de textures que le jeu teinte au rendu : un mod les livre grises comme le jeu, sans couleur lisible dans ses données.
 TINTED_WORDS = {"leaves", "grass", "fern", "vine", "vines", "lily", "stem", "water", "foliage"}
+NUMBERED_FAMILY = 10
 # Modrinth demande un User-Agent propre à l'application, les agents génériques de bibliothèques HTTP risquent d'être bloqués.
 MODRINTH_HEADERS = {"User-Agent": "mc-texture-flow"}
 # Mods au style proche du jeu (palette, pixel art 16x16, noms en *_planks, *_bricks, *_ore...) : plus de textures et de mots connus
@@ -87,10 +88,14 @@ def potion_variants() -> list[tuple[str, str, int]]:
         *(("potion", f"{name}_potion", color) for name, color in others),
     ]
 
-# Textures de block/ et item/ qui ne sont pas un bloc ou un item complet : fissures de minage, debug, calques posés sur une autre texture,
-# morceaux du bundle ouvert, et les frames d'aiguille de la montre, des boussoles et de la lumière : 144 quasi-doublons (7% du dataset)
+# Textures de block/ et item/ qui ne sont pas un bloc ou un item complet : fissures de minage, debug, calques posés sur une autre texture
+# (overlay, partie lumineuse _emissive/_e/_glow/_shine), particules, morceaux du bundle ouvert, icônes d'emplacement vide et textures "manquantes"
+# de mods (damier magenta null_*), et les frames d'aiguille de la montre, des boussoles et de la lumière : 144 quasi-doublons (7% du dataset)
 # dont seule la _00 est gardée, comme la première frame des textures animées.
-INTERNAL = re.compile(r"destroy_(oit_)?stage_\d|debug2?|.+_overlay|.*bundle_open_(back|front)|(clock|compass|recovery_compass|light)_(0[1-9]|[1-9]\d)")
+INTERNAL = re.compile(
+    r"destroy_(oit_)?stage_\d|debug2?|.+_(overlay|emissive|e|glow|shine|particle)(_?\d+)?|.*bundle_open_(back|front)|empty(_.+)?|(liquid_)?null(_.+)?"
+    r"|(clock|compass|recovery_compass|light)_(0[1-9]|[1-9]\d)"
+)
 
 def version_key(name: str) -> tuple[bool, tuple[int, ...]]:
     """Clé de tri : les releases ("26.3") passent avant les snapshots ("26.3-snapshot-6") et les builds historiques."""
@@ -142,11 +147,13 @@ class Use:
     """
     Une texture posée par un modèle : sur une face (sa zone d'UV) ou comme calque d'un item "generated" (toute la texture). `natural` dit
     si la zone correspond à la position de la face dans le bloc : les faces naturelles d'éléments voisins recomposent le dessin d'origine.
+    `tint` est le tintindex d'une face, ou le numéro d'un calque (`layer`), que le jeu teinte avec la couleur de même indice de l'item.
     """
     texture: str
     tint: int | None
     rect: Rect
     natural: bool
+    layer: bool
 
 class Models:
     """
@@ -203,7 +210,7 @@ class Models:
         elements = next((cast(list[dict[str, object]], m["elements"]) for m in chain if "elements" in m), None)
         if elements is None:
             layers = ((int(key.removeprefix("layer")), resolve(value)) for key, value in textures.items() if re.fullmatch(r"layer\d+", key))
-            return [Use(texture, index, FULL, True) for index, texture in layers if texture]
+            return [Use(texture, index, FULL, True, True) for index, texture in layers if texture]
         out: list[Use] = []
         for element in elements:
             start, end = cast(list[float], element.get("from", [0, 0, 0])), cast(list[float], element.get("to", [16, 16, 16]))
@@ -211,7 +218,7 @@ class Models:
                 if texture := resolve(face.get("texture")):
                     natural = normalized(default_uv(direction, start, end))
                     rect = normalized(cast(Rect, tuple(cast(list[float], face["uv"])))) if face.get("uv") else natural
-                    out.append(Use(texture, cast(int | None, face.get("tintindex")), rect, rect == natural))
+                    out.append(Use(texture, cast(int | None, face.get("tintindex")), rect, rect == natural, False))
         return out
 
     def uses_by_texture(self, namespaces: set[str]) -> dict[str, list[Use]]:
@@ -388,17 +395,14 @@ def tint(png: bytes, color: int) -> bytes:
         Image.merge("RGBA", (*tinted, alpha)).save(out, "PNG")
         return out.getvalue()
 
-def is_gray_tinted(png: bytes, name: str) -> bool:
-    """Texture grise d'une famille que le jeu teinte au rendu (feuilles, herbe...) : sans les données de teinte du mod, elle serait apprise grise."""
-    if not TINTED_WORDS & set(name.split("_")):
-        return False
+def is_gray(png: bytes) -> bool:
     with Image.open(io.BytesIO(png)) as img:
         rgba = np.asarray(img.convert("RGBA")).astype(np.int16)
     rgb = rgba[..., :3][rgba[..., 3] > 0]
     return len(rgb) > 0 and float((rgb.max(axis=1) - rgb.min(axis=1)).mean()) < 4
 
 def extract_jar(
-    jar: zipfile.ZipFile, targets: dict[str, Path], colors: dict[str, int], uses: dict[str, list[Use]], mod: bool,
+    jar: zipfile.ZipFile, targets: dict[str, Path], colors: dict[str, int], uses: dict[str, list[Use]], mod: bool, tinted: frozenset[str] = frozenset(),
 ) -> tuple[int, int, int]:
     """
     Écrit chaque texture du jar (clé de `targets`) vers son chemin et renvoie (textures écrites, dont animées, dont teintes).
@@ -406,8 +410,8 @@ def extract_jar(
     Les textures animées sont réduites à leur première frame : garder toutes les frames sur-représenterait
     ces textures dans le dataset et pousserait le modèle à les sur-apprendre. Les .mcmeta ne sont pas écrits.
     `colors` multiplie une texture par sa couleur (voir `Tints`). Les planches d'UV sont écartées d'après leurs `uses` (`is_uv_sheet`).
-    Pour un mod (`mod`), seules les frames 16x16 sont gardées (pas de textures HD) et les textures grises des familles teintées
-    sont écartées (`is_gray_tinted`).
+    Pour un mod (`mod`), seules les frames 16x16 sont gardées (pas de textures HD), et une entrée de `tinted` grise est écartée : le mod
+    la teint au rendu avec une couleur de son code, illisible, et elle serait apprise grise.
     """
     mcmetas = {n for n in jar.namelist() if n.endswith(".mcmeta")}
 
@@ -423,7 +427,7 @@ def extract_jar(
                 return False, False, False
             if height > 16:
                 animation = {"width": 16, "height": 16}
-            if is_gray_tinted(data, Path(name).stem):
+            if name in tinted and is_gray(data):
                 return False, False, False
         elif f"{name}.mcmeta" in mcmetas:
             animation = json.loads(jar.read(f"{name}.mcmeta")).get("animation")
@@ -512,9 +516,49 @@ def extract_mods(jars: list[Path], game_jar: Path, output_dir: Path) -> int:
                     match = MOD_TEXTURE.fullmatch(name)
                     if match and match[1] != "minecraft" and not INTERNAL.fullmatch(match[3]):
                         targets[name] = output_dir / match[1] / match[2] / f"{match[3]}.png"
-                uses = Models([jar, game]).uses_by_texture({name.split("/")[1] for name in targets})
-                total += extract_jar(jar, targets, {}, uses, mod=True)[0]
+                drop_numbered_families(targets)
+                models = Models([jar, game])
+                namespaces = {name.split("/")[1] for name in targets}
+                uses = models.uses_by_texture(namespaces)
+                total += extract_jar(jar, targets, {}, uses, mod=True, tinted=tinted_entries(targets, models, namespaces))[0]
     return total
+
+def tinted_entries(targets: dict[str, Path], models: Models, namespaces: set[str]) -> frozenset[str]:
+    """
+    Textures qu'un mod teint au rendu : une face de modèle leur donne un tintindex (trèfle, mousse, myalite de Biomes O' Plenty...), elles
+    portent le nom d'une telle texture, ou ce sont les calques d'un item dont le modèle porte le nom d'un modèle de bloc teint (l'item
+    "hanging_prismarite" du bloc du même nom, teint par le même code sans tintindex dans son modèle). Pour celles qu'aucun modèle n'utilise,
+    un mot de famille teintée (feuilles, herbe...) suffit.
+    """
+    tinted: set[str] = set()
+    tinted_blocks: set[tuple[str, str]] = set()
+    for ref in (r for r in models.entries if r.split(":", 1)[0] in namespaces):
+        face_tinted = [texture_entry(u.texture) for u in models.uses(ref) if u.tint is not None and not u.layer]
+        tinted.update(face_tinted)
+        if face_tinted:
+            tinted_blocks.add((ref.split(":", 1)[0], ref.rsplit("/", 1)[-1]))
+    for ref in (r for r in models.entries if r.split(":", 1)[0] in namespaces and "/item/" in f"/{r.split(':', 1)[1]}"):
+        if (ref.split(":", 1)[0], ref.rsplit("/", 1)[-1]) in tinted_blocks:
+            tinted.update(texture_entry(layer) for layer in models.layers(ref))
+    tinted_names = {(entry.split("/")[1], Path(entry).stem) for entry in tinted}
+    return frozenset(
+        name for name in targets
+        if (name.split("/")[1], Path(name).stem) in tinted_names or TINTED_WORDS & set(Path(name).stem.split("_"))
+    )
+
+def drop_numbered_families(targets: dict[str, Path]) -> None:
+    """
+    Une famille numérotée d'au moins NUMBERED_FAMILY variantes (49 bouliers de Quark, 16 niveaux d'un illuminateur de Supplementaries) est une
+    suite d'états quasi identiques, comme les frames de la montre : seule la première reste. Les stades de pousse, 8 au plus, restent tous.
+    """
+    families: dict[tuple[str, str], list[tuple[int, str]]] = {}
+    for name in targets:
+        if match := re.fullmatch(r"(.+?)_?(\d+)", Path(name).stem):
+            families.setdefault((str(Path(name).parent), match[1]), []).append((int(match[2]), name))
+    for members in families.values():
+        if len(members) >= NUMBERED_FAMILY:
+            for _, name in sorted(members)[1:]:
+                del targets[name]
 
 def installed_versions() -> list[str]:
     """Versions du jeu avec leur jar, la plus récente d'abord. Tri naturel (26.3 > 26.2 > 1.21.11) avec les releases avant les snapshots."""
