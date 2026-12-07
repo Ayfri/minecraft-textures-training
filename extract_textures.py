@@ -1,5 +1,5 @@
 # /// script
-# dependencies = ["rich", "Pillow"]
+# dependencies = ["rich", "Pillow", "numpy"]
 # ///
 
 import io
@@ -10,7 +10,9 @@ import zipfile
 from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 from typing import cast
+from urllib.request import Request, urlopen
 
+import numpy as np
 from PIL import Image
 from rich.columns import Columns
 from rich.console import Console
@@ -20,6 +22,22 @@ from rich.table import Table
 
 TEXTURES_ROOT = "assets/minecraft/textures/"
 WORKERS = os.cpu_count() or 1
+MODS_DIR = Path("./mods")
+MOD_TEXTURES = MODS_DIR / "textures"
+# Un namespace ou un nom qui commence par un point est refusé : "assets/../textures/..." écrirait hors du dossier de sortie.
+MOD_TEXTURE = re.compile(r"assets/([a-z0-9_-][a-z0-9_.-]*)/textures/(block|item)/([a-z0-9_-][a-z0-9_.-]*)\.png")
+# Familles de textures que le jeu teinte au rendu : un mod les livre grises comme le jeu, sans couleur lisible dans ses données.
+TINTED_WORDS = {"leaves", "grass", "fern", "vine", "vines", "lily", "stem", "water", "foliage"}
+# Modrinth demande un User-Agent propre à l'application, les agents génériques de bibliothèques HTTP risquent d'être bloqués.
+MODRINTH_HEADERS = {"User-Agent": "mc-texture-flow"}
+# Mods au style proche du jeu (palette, pixel art 16x16, noms en *_planks, *_bricks, *_ore...) : plus de textures et de mots connus
+# pour l'entraînement, sans éloigner le style du vanilla. Leurs textures ne servent qu'à un entraînement local.
+VANILLA_LIKE_MODS = [
+    "create", "create-deco", "farmers-delight", "quark", "blockus", "spelunkery", "charm", "deeperdarker", "immersive-weathering",
+    "clutter", "environmental", "atmospheric", "neapolitan", "upgrade-aquatic", "autumnity", "buzzier-bees", "biomes-o-plenty",
+    "regions-unexplored", "ecologics", "natures-spirit", "wilder-wild", "twigs", "galosphere", "mythicmetals", "supplementaries",
+    "friends-and-foes",
+]
 # Textures teintées par le code (BlockColors) sans item qui porte leur couleur. Valeurs lues dans le jar 26.3 : redstone à puissance 15
 # (formule de RedstoneWireBlock), tiges (constante -2046180), herbe et feuillage sec des colormaps au point (0.5, 1.0) des items, eau de plains.
 REDSTONE, STEM, GRASS, DRY_FOLIAGE, WATER = 0xFF3300, 0xE0C71C, 0x7CBD6B, 0xA37146, 0x3F76E4
@@ -149,48 +167,119 @@ def tint(png: bytes, color: int) -> bytes:
         Image.merge("RGBA", (*tinted, alpha)).save(out, "PNG")
         return out.getvalue()
 
-def extract_version(jar_path: Path, output_dir: Path, clean_only: bool) -> tuple[int, int, int]:
+def is_gray_tinted(png: bytes, name: str) -> bool:
+    """Texture grise d'une famille que le jeu teinte au rendu (feuilles, herbe...) : sans les données de teinte du mod, elle serait apprise grise."""
+    if not TINTED_WORDS & set(name.split("_")):
+        return False
+    with Image.open(io.BytesIO(png)) as img:
+        rgba = np.asarray(img.convert("RGBA")).astype(np.int16)
+    rgb = rgba[..., :3][rgba[..., 3] > 0]
+    return len(rgb) > 0 and float((rgb.max(axis=1) - rgb.min(axis=1)).mean()) < 4
+
+def extract_jar(jar: zipfile.ZipFile, targets: dict[str, Path], colors: dict[str, int], mod: bool) -> tuple[int, int, int]:
     """
-    Extrait les textures du jar dans output_dir et renvoie (textures extraites, dont animées, dont teintes).
+    Écrit chaque texture du jar (clé de `targets`) vers son chemin et renvoie (textures écrites, dont animées, dont teintes).
 
     Les textures animées sont réduites à leur première frame : garder toutes les frames sur-représenterait
     ces textures dans le dataset et pousserait le modèle à les sur-apprendre. Les .mcmeta ne sont pas écrits.
-    Les textures grises que le jeu colore au rendu sont écrites avec leur couleur par défaut (voir `Tints`).
+    `colors` multiplie une texture par sa couleur (voir `Tints`). Pour un mod (`mod`), seules les frames 16x16 sont gardées
+    (pas de textures HD) et les textures grises des familles teintées sont écartées (`is_gray_tinted`).
     """
+    mcmetas = {n for n in jar.namelist() if n.endswith(".mcmeta")}
+
+    def extract_one(name: str) -> tuple[bool, bool, bool]:
+        data = jar.read(name)
+        animation = None
+        if mod:
+            # Les .mcmeta de mods contredisent parfois leur image : une texture animée n'est gardée que si c'est une bande verticale
+            # de frames 16x16, réduite à la première. Une grande image sans .mcmeta est une planche, pas une texture.
+            with Image.open(io.BytesIO(data)) as img:
+                width, height = img.size
+            if width != 16 or height % 16 or (height > 16 and f"{name}.mcmeta" not in mcmetas):
+                return False, False, False
+            if height > 16:
+                animation = {"width": 16, "height": 16}
+            if is_gray_tinted(data, Path(name).stem):
+                return False, False, False
+        elif f"{name}.mcmeta" in mcmetas:
+            animation = json.loads(jar.read(f"{name}.mcmeta")).get("animation")
+        if animation is not None:
+            data = first_frame(data, animation.get("width"), animation.get("height"))
+        color = colors.get(name)
+        if color is not None:
+            data = tint(data, color)
+        targets[name].write_bytes(data)
+        return True, animation is not None, color is not None
+
+    # Un mkdir par fichier coûtait ~35% du temps d'extraction (mesuré), alors qu'il n'y a qu'environ 190 dossiers.
+    for folder in {path.parent for path in targets.values()}:
+        folder.mkdir(parents=True, exist_ok=True)
+
+    with ThreadPoolExecutor(WORKERS) as pool:
+        results = list(pool.map(extract_one, targets))
+    return sum(w for w, _, _ in results), sum(a for _, a, _ in results), sum(t for _, _, t in results)
+
+def extract_version(jar_path: Path, output_dir: Path, clean_only: bool) -> tuple[int, int, int]:
+    """Extrait les textures du jeu dans output_dir (voir `extract_jar`). Les textures grises que le jeu colore au rendu sont recolorées."""
     prefixes = (f"{TEXTURES_ROOT}block/", f"{TEXTURES_ROOT}item/") if clean_only else (TEXTURES_ROOT,)
-
     with zipfile.ZipFile(jar_path) as jar:
-        names = jar.namelist()
-        mcmetas = {n for n in names if n.endswith(".mcmeta")}
         # Les jars 26.x contiennent des entrées de dossier ("assets/minecraft/textures/block/") à ignorer.
-        textures = [
-            n for n in names
+        targets = {
+            n: output_dir / n.removeprefix(TEXTURES_ROOT) for n in jar.namelist()
             if n.startswith(prefixes) and not n.endswith(("/", ".mcmeta")) and not (clean_only and INTERNAL.fullmatch(Path(n).stem))
-        ]
-        colors = Tints(jar).colors()
+        }
+        colors = {f"{TEXTURES_ROOT}{texture}.png": color for texture, color in Tints(jar).colors().items()}
+        return extract_jar(jar, targets, colors, mod=False)
 
-        def extract_one(name: str) -> tuple[bool, bool]:
-            data = jar.read(name)
-            animation = None
-            if f"{name}.mcmeta" in mcmetas:
-                animation = json.loads(jar.read(f"{name}.mcmeta")).get("animation")
-            if animation is not None:
-                data = first_frame(data, animation.get("width"), animation.get("height"))
-            color = colors.get(name.removeprefix(TEXTURES_ROOT).removesuffix(".png"))
-            if color is not None:
-                data = tint(data, color)
+def download_mods(slugs: list[str], folder: Path) -> list[Path]:
+    """
+    Dernière version publiée de chaque mod sur Modrinth, quels que soient le loader et la version du jeu : seules les textures servent.
+    Un jar déjà présent n'est pas retéléchargé.
+    """
+    folder.mkdir(parents=True, exist_ok=True)
 
-            (output_dir / name.removeprefix(TEXTURES_ROOT)).write_bytes(data)
-            return animation is not None, color is not None
+    def fetch(slug: str) -> Path:
+        try:
+            request = Request(f"https://api.modrinth.com/v2/project/{slug}/version?include_changelog=false", headers=MODRINTH_HEADERS)
+            with urlopen(request, timeout=60) as response:
+                files = cast(list[dict[str, object]], json.load(response)[0]["files"])
+            file = next((f for f in files if f["primary"]), files[0])
+            path = folder / cast(str, file["filename"])
+            if not path.exists():
+                # Écrit à côté puis renommé : un téléchargement coupé ne laisse pas un jar tronqué que le cache prendrait pour complet.
+                partial = path.with_suffix(".part")
+                with urlopen(Request(cast(str, file["url"]), headers=MODRINTH_HEADERS), timeout=60) as response:
+                    partial.write_bytes(response.read())
+                partial.replace(path)
+            return path
+        except Exception as error:
+            raise RuntimeError(f"téléchargement du mod {slug!r} impossible") from error
 
-        # Un mkdir par fichier coûtait ~35% du temps d'extraction (mesuré), alors qu'il n'y a qu'environ 190 dossiers.
-        for folder in {(output_dir / n.removeprefix(TEXTURES_ROOT)).parent for n in textures}:
-            folder.mkdir(parents=True, exist_ok=True)
+    with ThreadPoolExecutor(8) as pool:
+        return list(pool.map(fetch, slugs))
 
-        with ThreadPoolExecutor(WORKERS) as pool:
-            results = list(pool.map(extract_one, textures))
+def extract_mods(jars: list[Path], output_dir: Path) -> int:
+    """
+    Extrait les textures block/item 16x16 de chaque mod dans output_dir/<namespace>/{block,item} et renvoie leur nombre.
+    Le namespace "minecraft" d'un mod ne contient que des remplacements de textures du jeu : il est ignoré.
+    """
+    total = 0
+    for jar_path in jars:
+        with zipfile.ZipFile(jar_path) as jar:
+            targets: dict[str, Path] = {}
+            for name in jar.namelist():
+                match = MOD_TEXTURE.fullmatch(name)
+                if match and match[1] != "minecraft" and not INTERNAL.fullmatch(match[3]):
+                    targets[name] = output_dir / match[1] / match[2] / f"{match[3]}.png"
+            total += extract_jar(jar, targets, {}, mod=True)[0]
+    return total
 
-    return len(textures), sum(a for a, _ in results), sum(t for _, t in results)
+def extract_mod_textures() -> None:
+    console = Console()
+    console.print(f"[bold green]Téléchargement de {len(VANILLA_LIKE_MODS)} mods depuis Modrinth...[/bold green]")
+    jars = download_mods(VANILLA_LIKE_MODS, MODS_DIR / "jars")
+    total = extract_mods(jars, MOD_TEXTURES)
+    console.print(f"\n[bold green]✔ Terminé ![/bold green] {total} textures de mods dans : [yellow]{MOD_TEXTURES.absolute()}[/yellow]")
 
 def extract_mc_textures() -> None:
     console = Console()

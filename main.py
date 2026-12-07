@@ -22,7 +22,7 @@ from rich.progress import BarColumn, MofNCompleteColumn, Progress, SpinnerColumn
 from rich.prompt import Prompt
 from torch import Tensor
 
-from extract_textures import extract_mc_textures, version_key
+from extract_textures import MOD_TEXTURES, extract_mc_textures, extract_mod_textures, version_key
 from model import PAD, FlowUNet, ModelConfig, Sampler, Vocab
 from preview import sheet, terminal_view, to_images
 
@@ -46,6 +46,8 @@ class TrainerConfig(BaseModel):
     output_dir: Path = Path("./output")
 
     texture_filter: Literal["block", "item", "all"] = "all"
+    # Ajoute les textures des mods au style vanilla extraites dans MOD_TEXTURES (menu, option 4).
+    mods: bool = False
     debug_images: int = 200
     debug_mode: bool = False
 
@@ -72,8 +74,11 @@ class TrainerConfig(BaseModel):
     # Les aperçus et la validation tournent ensemble.
     preview_every: int = 200
 
-def load_dataset(config: TrainerConfig, console: Console) -> tuple[Tensor, list[list[str]]]:
-    """Charge les textures en RGBA à la résolution du modèle, avec le texte (dossier + mots du nom) de chacune."""
+def load_dataset(config: TrainerConfig, console: Console) -> tuple[Tensor, list[list[str]], int]:
+    """
+    Charge les textures en RGBA à la résolution du modèle, avec le texte (dossier + mots du nom) de chacune.
+    Les textures de mods (`config.mods`) viennent après celles du jeu, dont le nombre est aussi renvoyé.
+    """
     folders = ["block", "item"] if config.texture_filter == "all" else [config.texture_filter]
     paths = sorted(p for folder in folders for p in (config.data_dir / folder).glob("*.png"))
 
@@ -85,18 +90,32 @@ def load_dataset(config: TrainerConfig, console: Console) -> tuple[Tensor, list[
         paths = paths[:config.debug_images]
         console.print(f"⚡ DEBUG MODE: dataset réduit à {len(paths)} images.")
 
+    vanilla = len(paths)
+    if config.mods:
+        mod_paths = sorted(p for folder in folders for p in MOD_TEXTURES.glob(f"*/{folder}/*.png"))
+        if config.debug_mode:
+            random.Random(0).shuffle(mod_paths)
+            mod_paths = mod_paths[:config.debug_images]
+        paths += mod_paths
+
     size = ModelConfig.model_fields["size"].default
     images = []
     for path in paths:
         with Image.open(path) as img:
             images.append(np.array(img.convert("RGBA").resize((size, size), Image.Resampling.NEAREST)))
 
+    # Une texture de mod identique pixel pour pixel à une du jeu (43 sur 9142) ferait fuir une texture de validation dans l'entraînement.
+    visible = [np.where(image[..., 3:] > 0, image, 0).tobytes() for image in images]
+    known = set(visible[:vanilla])
+    keep = [i for i, key in enumerate(visible) if i < vanilla or key not in known]
+    images, paths = [images[i] for i in keep], [paths[i] for i in keep]
+
     pixels = torch.from_numpy(np.stack(images)).permute(0, 3, 1, 2).float() / 127.5 - 1.0
     # L'alpha est binaire (un pixel est présent ou non), et la couleur d'un pixel transparent est du bruit dans les PNG : on la neutralise.
     opaque = (pixels[:, 3:] > 0).float()
     pixels = torch.cat([pixels[:, :3] * opaque, opaque * 2 - 1], dim=1)
 
-    return pixels, [Vocab.split(p.parent.name, p.stem) for p in paths]
+    return pixels, [Vocab.split(p.parent.name, p.stem) for p in paths], vanilla
 
 class FlowTrainer:
     """
@@ -114,14 +133,15 @@ class FlowTrainer:
 
     def setup(self):
         cfg = self.config
-        pixels, texts = load_dataset(cfg, self.console)
+        pixels, texts, vanilla = load_dataset(cfg, self.console)
         if not len(pixels):
             self.console.print("[red]❌ Aucune image trouvée avec ce filtre ! Vérifie tes dossiers.[/red]")
             sys.exit(1)
 
-        order = torch.randperm(len(pixels), generator=torch.Generator().manual_seed(0)).tolist()
-        cut = int(len(order) * cfg.validation)
-        val, train = torch.tensor(order[:cut]), torch.tensor(order[cut:])
+        # La validation ne prend que des textures du jeu : c'est le style du jeu qui décide de l'arrêt, même avec les mods.
+        order = torch.randperm(vanilla, generator=torch.Generator().manual_seed(0)).tolist()
+        cut = int(vanilla * cfg.validation)
+        val, train = torch.tensor(order[:cut]), torch.tensor(order[cut:] + list(range(vanilla, len(texts))))
         # Le vocabulaire ne vient que de l'entraînement : un mot propre à la validation est ignoré, comme un mot inconnu à l'inférence.
         self.vocab = Vocab.build([texts[i] for i in train.tolist()])
         text_len = max(map(len, texts))
@@ -350,11 +370,15 @@ def start_training_wizard():
     filter_map: dict[str, Literal["block", "item", "all"]] = {"blocks": "block", "items": "item", "tout": "all"}
 
     debug = Prompt.ask("Mode Debug (Max 200 images, ultra rapide) ?", choices=["y", "n"], default="n") == "y"
+    mods = any(MOD_TEXTURES.glob("*/*/*.png")) and Prompt.ask("Ajouter les textures de mods ?", choices=["y", "n"], default="n") == "y"
 
     FlowTrainer(TrainerConfig(
         data_dir=base_dir / version,
         debug_mode=debug,
         texture_filter=filter_map[filter_choice],
+        mods=mods,
+        # Avec les mods, la validation baisse encore à 5 min (0.133) : l'arrêt anticipé tombe vers 11 min (16400 steps, 0.114, mesuré).
+        max_minutes=15 if mods else TrainerConfig.model_fields["max_minutes"].default,
     )).train()
 
 if __name__ == "__main__":
@@ -367,12 +391,13 @@ if __name__ == "__main__":
     console.print("[bold blue]1.[/bold blue] Extraire les textures")
     console.print("[bold blue]2.[/bold blue] Lancer l'entraînement du U-Net")
     console.print("[bold blue]3.[/bold blue] Les deux (Enchaîner)")
+    console.print("[bold blue]4.[/bold blue] Télécharger et extraire les textures de mods au style vanilla (optionnel)")
     console.print("[bold blue]q.[/bold blue] Quitter")
     console.print("")
 
     choice = Prompt.ask(
         "Que veux-tu faire ?",
-        choices=["1", "2", "3", "q"],
+        choices=["1", "2", "3", "4", "q"],
         default="2"
     )
 
@@ -383,5 +408,7 @@ if __name__ == "__main__":
     elif choice == "3":
         extract_mc_textures()
         start_training_wizard()
+    elif choice == "4":
+        extract_mod_textures()
     elif choice == "q":
         console.print("[yellow]Bye![/yellow]")
