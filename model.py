@@ -1,0 +1,208 @@
+import math
+from typing import override
+from itertools import pairwise
+
+import torch
+import torch.nn.functional as F
+from pydantic import BaseModel
+from torch import Tensor, nn
+
+PAD = 0
+
+class ModelConfig(BaseModel):
+    vocab_size: int
+    text_len: int
+    size: int = 16
+    # RGB + alpha : la transparence des items est apprise directement au lieu d'être composée sur un fond blanc.
+    image_channels: int = 4
+    channels: int = 64
+    mults: tuple[int, ...] = (1, 2, 4)
+    blocks_per_level: int = 2
+    heads: int = 4
+    text_dim: int = 256
+    text_layers: int = 2
+    # Pas d'attention à pleine résolution : 256 pixels de self-attention coûtent le plus cher pour un gain visuel quasi nul sur 16x16.
+    attention_from_level: int = 1
+
+class Vocab:
+    """Vocabulaire de mots : "diamond_sword" dans le dossier "item" devient ["item", "diamond", "sword"]. L'id 0 est le padding, aussi utilisé comme condition nulle."""
+
+    def __init__(self, words: list[str]):
+        self.words = words
+        self.index = {w: i for i, w in enumerate(words)}
+
+    @classmethod
+    def build(cls, texts: list[list[str]]) -> "Vocab":
+        return cls(["<pad>", *sorted({w for t in texts for w in t})])
+
+    @staticmethod
+    def split(kind: str, name: str) -> list[str]:
+        return [kind, *name.lower().split("_")]
+
+    def encode(self, words: list[str], length: int) -> list[int]:
+        """Les mots inconnus sont ignorés : un nom composé de mots connus ("emerald_sword") reste généré, les mots hors vocabulaire n'ont aucun sens appris."""
+        ids = [self.index[w] for w in words if w in self.index][:length]
+        return ids + [PAD] * (length - len(ids))
+
+class Attention(nn.Module):
+    def __init__(self, dim: int, context_dim: int, heads: int):
+        super().__init__()
+        self.heads = heads
+        self.q = nn.Linear(dim, dim, bias=False)
+        self.kv = nn.Linear(context_dim, 2 * dim, bias=False)
+        self.out = nn.Linear(dim, dim)
+
+    @override
+    def forward(self, x: Tensor, context: Tensor) -> Tensor:
+        b, n, d = x.shape
+        k, v = self.kv(context).chunk(2, dim=-1)
+        q, k, v = (t.view(b, -1, self.heads, d // self.heads).transpose(1, 2) for t in (self.q(x), k, v))
+        return self.out(F.scaled_dot_product_attention(q, k, v).transpose(1, 2).reshape(b, n, d))
+
+class SpatialTransformer(nn.Module):
+    """Self-attention sur les pixels, cross-attention sur les mots, puis MLP."""
+
+    def __init__(self, dim: int, context_dim: int, heads: int):
+        super().__init__()
+        self.norm1, self.norm2, self.norm3 = (nn.LayerNorm(dim) for _ in range(3))
+        self.self_attn = Attention(dim, dim, heads)
+        self.cross_attn = Attention(dim, context_dim, heads)
+        self.mlp = nn.Sequential(nn.Linear(dim, 4 * dim), nn.GELU(), nn.Linear(4 * dim, dim))
+
+    @override
+    def forward(self, x: Tensor, context: Tensor) -> Tensor:
+        b, c, h, w = x.shape
+        s = x.flatten(2).transpose(1, 2)
+        n = self.norm1(s)
+        s = s + self.self_attn(n, n)
+        s = s + self.cross_attn(self.norm2(s), context)
+        s = s + self.mlp(self.norm3(s))
+        return s.transpose(1, 2).reshape(b, c, h, w)
+
+class ResBlock(nn.Module):
+    def __init__(self, in_ch: int, out_ch: int, time_dim: int):
+        super().__init__()
+        self.norm1 = nn.GroupNorm(32, in_ch)
+        self.conv1 = nn.Conv2d(in_ch, out_ch, 3, padding=1)
+        self.time = nn.Linear(time_dim, 2 * out_ch)
+        self.norm2 = nn.GroupNorm(32, out_ch)
+        self.conv2 = nn.Conv2d(out_ch, out_ch, 3, padding=1)
+        self.skip = nn.Conv2d(in_ch, out_ch, 1) if in_ch != out_ch else nn.Identity()
+
+    @override
+    def forward(self, x: Tensor, temb: Tensor) -> Tensor:
+        h = self.conv1(F.silu(self.norm1(x)))
+        scale, shift = self.time(F.silu(temb))[:, :, None, None].chunk(2, dim=1)
+        h = self.conv2(F.silu(self.norm2(h) * (1 + scale) + shift))
+        return self.skip(x) + h
+
+class Stage(nn.Module):
+    def __init__(self, in_ch: int, out_ch: int, config: ModelConfig, time_dim: int, attend: bool = True):
+        super().__init__()
+        self.res = ResBlock(in_ch, out_ch, time_dim)
+        self.attn = SpatialTransformer(out_ch, config.text_dim, config.heads) if attend else None
+
+    @override
+    def forward(self, x: Tensor, temb: Tensor, context: Tensor) -> Tensor:
+        h = self.res(x, temb)
+        return h if self.attn is None else self.attn(h, context)
+
+class TextEncoder(nn.Module):
+    def __init__(self, config: ModelConfig):
+        super().__init__()
+        self.tokens = nn.Embedding(config.vocab_size, config.text_dim)
+        self.positions = nn.Parameter(torch.zeros(config.text_len, config.text_dim))
+        layer = nn.TransformerEncoderLayer(config.text_dim, config.heads, 4 * config.text_dim, dropout=0.0, activation="gelu", batch_first=True, norm_first=True)
+        self.encoder = nn.TransformerEncoder(layer, config.text_layers, enable_nested_tensor=False)
+
+    @override
+    def forward(self, ids: Tensor) -> Tensor:
+        return self.encoder(self.tokens(ids) + self.positions)
+
+class FlowUNet(nn.Module):
+    """
+    U-Net de flow matching (rectified flow) : x_t = (1 - t) * x0 + t * bruit, le réseau prédit la vitesse (bruit - x0).
+    Conditionné par les mots du nom de la texture, via un petit encodeur de texte appris avec lui.
+    """
+
+    def __init__(self, config: ModelConfig):
+        super().__init__()
+        self.config = config
+        ch = config.channels
+        time_dim = 4 * ch
+        self.time_mlp = nn.Sequential(nn.Linear(ch, time_dim), nn.SiLU(), nn.Linear(time_dim, time_dim))
+        self.text = TextEncoder(config)
+        self.conv_in = nn.Conv2d(config.image_channels, ch, 3, padding=1)
+
+        self.down = nn.ModuleList()
+        self.downsample = nn.ModuleList()
+        skip_channels = [ch]
+        cur = ch
+        for level, mult in enumerate(config.mults):
+            for _ in range(config.blocks_per_level):
+                self.down.append(Stage(cur, ch * mult, config, time_dim, level >= config.attention_from_level))
+                cur = ch * mult
+                skip_channels.append(cur)
+            if level < len(config.mults) - 1:
+                self.downsample.append(nn.Conv2d(cur, cur, 3, stride=2, padding=1))
+                skip_channels.append(cur)
+
+        self.mid1 = Stage(cur, cur, config, time_dim)
+        self.mid2 = ResBlock(cur, cur, time_dim)
+
+        self.up = nn.ModuleList()
+        self.upsample = nn.ModuleList()
+        for level, mult in reversed(list(enumerate(config.mults))):
+            for _ in range(config.blocks_per_level + 1):
+                self.up.append(Stage(cur + skip_channels.pop(), ch * mult, config, time_dim, level >= config.attention_from_level))
+                cur = ch * mult
+            if level > 0:
+                self.upsample.append(nn.Conv2d(cur, cur, 3, padding=1))
+
+        self.norm_out = nn.GroupNorm(32, cur)
+        self.conv_out = nn.Conv2d(cur, config.image_channels, 3, padding=1)
+
+    def time_embedding(self, t: Tensor) -> Tensor:
+        half = self.config.channels // 2
+        freqs = torch.exp(-math.log(10_000) * torch.arange(half, device=t.device) / half)
+        angles = (t * 1000)[:, None] * freqs
+        return self.time_mlp(torch.cat([angles.cos(), angles.sin()], dim=-1))
+
+    @override
+    def forward(self, x: Tensor, t: Tensor, ids: Tensor) -> Tensor:
+        temb, context = self.time_embedding(t), self.text(ids)
+        per_level = self.config.blocks_per_level
+
+        h = self.conv_in(x)
+        skips = [h]
+        for i, stage in enumerate(self.down):
+            h = stage(h, temb, context)
+            skips.append(h)
+            if (i + 1) % per_level == 0 and (i + 1) // per_level <= len(self.downsample):
+                h = self.downsample[i // per_level](h)
+                skips.append(h)
+
+        h = self.mid2(self.mid1(h, temb, context), temb)
+
+        for i, stage in enumerate(self.up):
+            h = stage(torch.cat([h, skips.pop()], dim=1), temb, context)
+            if (i + 1) % (per_level + 1) == 0 and (i + 1) // (per_level + 1) <= len(self.upsample):
+                h = self.upsample[i // (per_level + 1)](F.interpolate(h, scale_factor=2, mode="nearest"))
+
+        return self.conv_out(F.silu(self.norm_out(h)))
+
+@torch.no_grad()
+def sample(model: FlowUNet, ids: Tensor, steps: int = 32, guidance: float = 3.0, generator: torch.Generator | None = None) -> Tensor:
+    """Intègre l'ODE de t=1 (bruit) à t=0 avec Euler, en classifier-free guidance. Renvoie des images dans [-1, 1]."""
+    config, device = model.config, ids.device
+    b = ids.shape[0]
+    x = torch.randn(b, config.image_channels, config.size, config.size, device=device, generator=generator)
+    both_ids = torch.cat([ids, torch.full_like(ids, PAD)])
+
+    for t0, t1 in pairwise(torch.linspace(1, 0, steps + 1).tolist()):
+        t = torch.full((2 * b,), t0, device=device)
+        with torch.autocast(device.type, torch.bfloat16):
+            cond, uncond = model(torch.cat([x, x]), t, both_ids).float().chunk(2)
+        x = x + (t1 - t0) * (uncond + guidance * (cond - uncond))
+
+    return x.clamp(-1, 1)
