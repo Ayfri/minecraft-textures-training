@@ -23,7 +23,7 @@ from rich.prompt import Prompt
 from torch import Tensor
 
 from extract_textures import extract_mc_textures, version_key
-from model import PAD, FlowUNet, ModelConfig, Vocab, sample
+from model import PAD, FlowUNet, ModelConfig, Sampler, Vocab
 from preview import sheet, terminal_view, to_images
 
 # Les textures suivies pendant l'entraînement : "emerald_pickaxe" n'existe pas dans le jeu, c'est le test de composition (mots connus, assemblage nouveau).
@@ -122,7 +122,7 @@ class FlowTrainer:
         self.console.print(f"✅ {len(self.images)} textures, {len(self.vocab.words)} mots, {self.images.numel() * 4 / 2**20:.1f} Mo en VRAM.")
 
         self.model = FlowUNet(self.model_config).to(self.device)
-        self.ema = copy.deepcopy(self.model).requires_grad_(False)
+        self.ema = copy.deepcopy(self.model).requires_grad_(False).eval()
         # detach() partage le stockage : les listes pour les opérations fusionnées sont construites une seule fois.
         self.model_params = [p.detach() for p in self.model.parameters()]
         self.ema_params = [p.detach() for p in self.ema.parameters()]
@@ -140,8 +140,9 @@ class FlowTrainer:
         params = sum(p.numel() for p in self.model.parameters()) / 1e6
         self.console.print(f"🧠 U-Net {params:.1f}M params, {'torch.compile (triton)' if has_triton else 'eager (triton absent)'} + CUDA graph.")
 
-        with self.console.status("Compilation et capture du graph (la première fois seulement, ensuite le cache d'inductor sert)..."):
+        with self.console.status("Compilation et capture des graphs (la première fois seulement, ensuite le cache d'inductor sert)..."):
             self.capture()
+            self.sampler = Sampler(self.ema, len(PREVIEW_PROMPTS), steps=PREVIEW_STEPS)
 
     def capture(self):
         """Les trois premiers steps tournent sur un stream annexe (alloue les gradients, compile), le quatrième est capturé."""
@@ -192,7 +193,7 @@ class FlowTrainer:
     def preview(self) -> tuple[list[Image.Image], Image.Image]:
         """Les textures suivies, générées par l'EMA avec le même bruit à chaque appel pour que seule la qualité change."""
         generator = torch.Generator(self.device).manual_seed(0)
-        images = to_images(sample(self.ema.eval(), self.preview_ids, steps=PREVIEW_STEPS, generator=generator))
+        images = to_images(self.sampler(self.preview_ids, generator=generator))
         return images, sheet(images, 8)
 
     def save(self):

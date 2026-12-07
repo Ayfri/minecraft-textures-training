@@ -7,7 +7,7 @@ from rich.console import Console
 from rich.panel import Panel
 from rich.prompt import FloatPrompt, Prompt
 
-from model import FlowUNet, ModelConfig, Vocab, sample
+from model import FlowUNet, ModelConfig, Sampler, Vocab
 from preview import sheet, to_images
 
 # Hors de ./textures, qui ne contient que les dumps de Minecraft utilisés pour l'entraînement.
@@ -29,6 +29,7 @@ def generate_texture():
     vocab = Vocab(checkpoint["words"])
     model = FlowUNet(config).cuda().eval()
     model.load_state_dict(checkpoint["ema"])
+    sampler = Sampler(model, VARIANTS)
 
     kinds = [k for k in ("block", "item") if k in vocab.index]
     generate_folder.mkdir(exist_ok=True)
@@ -47,7 +48,7 @@ def generate_texture():
 
         ids = torch.tensor([vocab.encode(words, config.text_len)] * VARIANTS, device="cuda")
         console.print(f"Generating {VARIANTS} variants of [italic]{' '.join(words)}[/italic]...")
-        images = to_images(sample(model, ids, guidance=guidance))
+        images = to_images(sampler(ids, guidance))
 
         base_name = f"gen_{re.sub(r'\W+', '_', name)}_{uuid4().hex[:6]}"
         for i, image in enumerate(images):
