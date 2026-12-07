@@ -1,96 +1,97 @@
 # mc-texture-flow
 
-A small U-Net trained from scratch, in pure PyTorch, to generate 16x16 Minecraft block and item textures from their name. It uses flow matching, keeps the whole dataset in VRAM and trains in a few minutes on one consumer GPU.
+Type a name, get a 16x16 Minecraft texture. None of the textures below exist in the game: the model builds `amethyst_pickaxe` or `diamond_bricks` out of words it learned from the real ones.
 
-## Usage
+![30 textures generated from names that don't exist in Minecraft](docs/showcase.png)
+
+It's a 25M-parameter U-Net trained from scratch with flow matching, in plain PyTorch, straight on pixels. On an RTX 4060 Ti a full training takes under 3.5 minutes on the game's textures alone, or 11 minutes with 9000 more from vanilla-style mods. Generating 8 variants of a name takes 51 ms.
+
+## Quick start
 
 ```bash
 uv sync
-uv run main.py        # menu: extract textures from your .minecraft jar, optionally download mod textures, then train
+uv run main.py        # 1: extract the textures from your Minecraft jar, 4: download mod textures (optional), 2: train
 uv run inference.py   # type a name ("emerald_sword"), get 8 variants in ./generated
-uv run pyrefly check  # strict type check
 ```
 
-Extraction reads `%APPDATA%/.minecraft/versions/<version>/<version>.jar` and writes `./textures/<version>/{block,item}`:
+Requirements: an NVIDIA GPU, and Minecraft installed on Windows (extraction reads `%APPDATA%/.minecraft/versions/<version>/<version>.jar`). The `triton-windows` wheel lets `torch.compile` fuse the kernels; without Triton the model runs eagerly.
 
-- Animated textures keep only their first frame.
-- Grayscale textures that the game tints at render time (grass, leaves, redstone dust, water, stems, leather, potions...) are written with their default color. The colors come from the jar: the `tints` of the item definitions, the grass colormap, and a short table for the blocks without a tinted item.
-- Textures that are not a complete block or item are skipped: mining cracks, debug textures, overlay layers, open bundle parts, and the clock, compass and light frames after `_00` (144 near-duplicates).
+Training writes `output/model.pt` (the best checkpoint) and `output/previews/evolution.png`, one row of tracked textures per preview, so you can watch them sharpen. In a terminal it also draws the samples live with half-block characters.
 
-Menu option 4 downloads the latest release of 26 mods with a vanilla-like style (Create, Quark, Farmer's Delight, Blockus, Biomes O' Plenty...) from Modrinth into `./mods/jars`, and extracts their 16x16 block and item textures into `./mods/textures/<mod>` (9024 textures, 6 s once downloaded). Gray textures of the families the game tints (leaves, grass, stems...) are skipped, since mods ship them gray like the game does. The training wizard then offers to add them, and loading drops the 43 that are pixel copies of a game texture. Many of these textures are All Rights Reserved, and Supplementaries forbids AI training in its license: this option is for local training only.
+## The interesting part: a name is not an ID
 
-Training writes to `./output`:
+`item/diamond_sword.png` becomes the words `item diamond sword`. A small transformer, trained with the U-Net, turns them into what the U-Net cross-attends to. So `emerald_sword` works as long as "emerald" and "sword" each appear somewhere in the data. Unknown words are ignored.
 
-- `model.pt`: the EMA weights with the best validation loss, the model config and the vocabulary.
-- `previews/latest.png`: the tracked textures at the latest preview.
-- `previews/evolution.png`: one row per preview, top to bottom, so the improvement reads at a glance.
+The catch: with 1900 textures, a full name is almost a unique key, and the easy way to lower the loss is to memorize which key maps to which image. Trained naively for 5 minutes, the model gets worse when you give it the right name of a texture it never saw than when you give it no name at all. Three changes fix that:
 
-In an interactive terminal the training shows a progress bar, the loss curve, the best validation loss and the tracked textures drawn live with half-block characters. Without a terminal (pipe, CI, `plain=True`) it prints one timestamped line every 50 steps instead.
+- **Word dropout.** During training each word except `item`/`block` disappears 15% of the time, so "diamond" has to mean something on its own.
+- **Early stopping.** 5% of the game's textures are held out. The loss on them bottoms out long before the training loss does, so the trainer keeps the best checkpoint and stops after 1500 steps without improvement.
+- **More data.** 26 vanilla-style mods add 8981 textures and grow the vocabulary from about 720 to about 2100 words.
+
+Measured on 100 textures held out of training, with a 5 minute cap and one run each:
+
+| Setup | Held-out loss | Right name vs empty name |
+| --- | --- | --- |
+| Plain training | 0.362 | +78%, the name hurts |
+| Word dropout + early stopping | 0.161 | -24% |
+| + residual branches initialized at zero | 0.157 | -26% |
+| + mod textures | 0.140 | -28% |
+
+The price is fidelity on the textures it trained on: drawing a known name back, the pixel error goes from 0.003 with plain training to 0.031, and 0.050 with mods after 5 minutes. With mods the game's textures are only about 17% of the batches, so a mods run gets 15 minutes and stops by itself around 11 (validation loss 0.114, against 0.133 at 5 minutes).
+
+## Data
+
+**Game textures.** Only `block/` and `item/`, about 1900 textures:
+
+- Animations keep their first frame.
+- Textures the game colors at render time ship gray in the jar (grass, leaves, redstone dust, water, leather, potions...). Extraction bakes in their default color, read from the jar's own data: item tint definitions, the grass colormap, and a short table checked against the game code for blocks without a tinted item.
+- Anything that isn't a whole block or item is skipped: mining cracks, debug textures, overlay layers, open bundle pieces, and 144 clock, compass and light frames that would make those items 7% of the dataset.
+
+**Mod textures** (menu option 4). Downloads the latest release of Create, Quark, Farmer's Delight, Blockus, Biomes O' Plenty and 21 others from Modrinth, and keeps their 16x16 block and item textures. Gray textures of tinted families are dropped, since mods ship them gray too, and so are the 43 that are pixel copies of a game texture. Many of these mods are All Rights Reserved and Supplementaries forbids AI training, so this is for local use only.
+
+## How it works
+
+- **Pixels.** RGBA in [-1, 1], 16x16, no VAE. Alpha is binary and transparent pixels are zeroed, so items keep real transparency.
+- **Flow matching.** With `x_t = (1 - t) * x0 + t * noise` the network predicts the velocity `noise - x0`, with logit-normal times. Sampling takes 16 Euler steps. Classifier-free guidance (3.0) only runs for `t` in [0.2, 0.8] ([Kynkäänniemi et al. 2024](https://arxiv.org/abs/2404.07724)), with a single conditional pass elsewhere. That's 40% of the compute of 32 fully guided steps, with more varied invented names.
+- **U-Net.** 64/128/256 channels over 16, 8 and 4 pixels, two residual blocks per level. Self-attention over pixels and cross-attention over words everywhere except full resolution, where they cost the most for almost nothing. The last layer of each residual branch starts at zero.
+- **One CUDA graph per training step.** The dataset lives in VRAM, and batch sampling, word dropout, forward, backward, clipping, fused AdamW and EMA all replay as a single graph. Learning rate, EMA decay and step counter are GPU tensors, so nothing returns to the CPU between log lines.
+- **One CUDA graph for sampling.** The 16 steps with guidance replay at once, and the EMA weights are read live, so training previews cost 50 ms.
+- **Time budget.** `max_minutes` caps the run. The cosine schedule needs a total step count, which is re-planned every 50 steps from the measured speed, previews included.
+
+## Speed
+
+RTX 4060 Ti 16 GB that also drives the desktop, batch 128, bf16.
+
+| Training step run as | ms/step |
+| --- | --- |
+| Eager PyTorch | ~200 |
+| `torch.compile` | ~115-170, the CPU can't launch kernels fast enough |
+| Compile + graphed forward and backward | ~52 |
+| Compile + whole step in one graph | ~40 (25-26 it/s) |
+
+The first three were measured with attention at full resolution too. Batch 256 or 512 only moves 3-6% more samples per second, and `max-autotune` saves 4.5% per step for a 15 minute first compilation.
+
+| Sampling 8 variants | ms |
+| --- | --- |
+| Eager, 32 guided steps | ~1700 |
+| One graph, 32 guided steps | 114 |
+| One graph, 16 steps, guidance on [0.2, 0.8] | 51 |
+
+## Limits
+
+- Ores (`oak_ore`, `crimson_ore`) come out as noisy speckles, and some logs too dark.
+- The variants of one name stay close to each other.
+- One word sometimes wins over the other: `redstone_apple` is just a red apple.
+- Weight decay 0.05 brings no measurable gain. Horizontal flips of block textures lower the held-out loss to 0.301 but make the model draw known textures mirrored. PyTorch's Muon optimizer can't be captured in a CUDA graph.
 
 ## Files
 
 | File | Role |
 | --- | --- |
-| `extract_textures.py` | Dumps textures from a Minecraft jar, recolors the tinted ones, skips the internal ones. Downloads and extracts mod textures. |
-| `main.py` | Dataset loading (with or without mods), the CUDA-graph trainer with validation, the launcher menu. |
-| `model.py` | `FlowUNet`, the word `Vocab`, and the graphed, guided `Sampler`. |
-| `preview.py` | Tensor to RGBA PNG, sheets, and the terminal rendering of samples. |
+| `extract_textures.py` | Game and mod texture extraction, recoloring, filtering, Modrinth downloads. |
+| `main.py` | Dataset loading, the graphed trainer with validation and early stopping, the menu. |
+| `model.py` | `FlowUNet`, the word `Vocab`, the graphed `Sampler`. |
 | `inference.py` | Interactive generation from `output/model.pt`. |
+| `preview.py` | PNG conversion, sheets, terminal rendering. |
 
-## How it works
-
-**Data.** Every texture is resized to 16x16 (nearest) and kept as RGBA in [-1, 1]. Alpha is binary and the color of transparent pixels is zeroed, so items keep real transparency. There is no VAE: the model works directly on pixels.
-
-**Conditioning.** A texture is described by its folder and the words of its file name: `item/diamond_sword.png` becomes `["item", "diamond", "sword"]`. A small transformer encoder, trained together with the U-Net, turns these words into the context the U-Net cross-attends to. A name never seen in the dataset still works when its words are known (`emerald_sword`). Unknown words are ignored. During training one condition in ten is dropped entirely, so sampling can use classifier-free guidance, and each word except the folder is dropped with probability 0.15, so a full name can't act as the id of one memorized texture.
-
-**Flow matching.** With `x_t = (1 - t) * x0 + t * noise`, the network predicts the velocity `noise - x0`. Times are drawn from a logit-normal distribution. Sampling integrates the ODE from `t = 1` to `0` in 16 Euler steps. Guidance (default 3.0) only applies for `t` in [0.2, 0.8] ([Kynkäänniemi et al. 2024](https://arxiv.org/abs/2404.07724)), elsewhere one conditional pass is enough. That costs 40% of 32 fully guided steps, with the same fidelity on known names and more varied invented ones. The whole sampling loop is one CUDA graph.
-
-**Model.** A U-Net with 64/128/256 channels over 16, 8 and 4 pixels, two residual blocks per level and about 24M parameters. Each block adds self-attention over pixels and cross-attention over words, except at full resolution where attention costs the most and brings almost nothing on 16x16. The last layer of every residual branch and the output layer start at zero, so each block starts as the identity.
-
-**Training step.** The batch is indexed straight out of VRAM. The whole step (batch sampling, word dropout, forward, backward, gradient clipping, fused AdamW, EMA) is one CUDA graph, so nothing returns to the CPU: the learning rate, the EMA decay and the step counter are GPU tensors and the loss accumulates on the GPU. The model goes through `torch.compile` first, which needs Triton (the `triton-windows` wheel on Windows, shipped with torch on Linux). Without Triton it runs eagerly, still inside the graph.
-
-**Validation and early stopping.** 5% of the game textures are held out (never mod textures, so the game's style decides when to stop). Every 200 steps the EMA is scored on them, with fixed noise at 10 fixed times. The best one is saved, and the run stops after 1500 steps without improvement. With about 2000 textures the model starts memorizing early: on textures it never saw, the loss bottoms out around step 3000 and then climbs back while the training loss keeps falling.
-
-**Time budget.** `max_minutes` (default 5) caps the run. The step count, which the cosine schedule needs, is re-planned at every log window from the average speed so far, previews and saves included. Compilation and graph capture happen before the clock starts.
-
-## Performance
-
-Measured on an RTX 4060 Ti 16 GB that also drives the desktop, batch 128, bf16 autocast, so timings carry some noise.
-
-| Training setup | ms/step | Notes |
-| --- | --- | --- |
-| Eager | ~200 | Thousands of kernel launches per step. |
-| `torch.compile` only | ~115-170 | Bound by the CPU launching kernels, the GPU computes ~50 ms of it. |
-| Compile + `reduce-overhead` graphs | ~52 | Forward and backward graphed, optimizer and EMA still launched one by one. |
-| Compile + whole step in one graph | ~40 (25-26 it/s) | Current setup. |
-
-The first three rows were measured on the same model with attention at every level, the last row on the current model without full-resolution attention, so the final gain is not purely the graph. Logging every step instead of every 50 forces a GPU sync each time and costs 10-25%. Batch 256 and 512 only move 6% and 3% more samples per second, and `max-autotune` saves 4.5% per step for a ~15 min first compilation, so neither is used.
-
-| Sampling 8 variants | ms | Notes |
-| --- | --- | --- |
-| Eager, 32 guided steps | ~1700 | Kernel launches dominate. |
-| One CUDA graph, 32 guided steps | 114 | Bit-identical output. Compiling it as well saves 40 ms more for 2 min of compilation. |
-| One CUDA graph, 16 steps, guidance on [0.2, 0.8] | 51 | Current sampler. |
-
-## Generalization
-
-Measured with 100 textures held out of training, whose words all appear in other textures, after 5 min of training (one run each). The held-out loss is the flow matching loss on those 100 textures; "without name" gives them an empty condition.
-
-| Variant | Held-out loss | Without name | Training loss |
-| --- | --- | --- | --- |
-| Before: 32 guided steps, plan made once | 0.346 | 0.197 | 0.017 |
-| + word dropout 0.15 | 0.210 | 0.203 | 0.033 |
-| + early stopping (best step, ~3000) | 0.144 | | 0.074 |
-
-On the filtered, recolored dataset (same 100 held-out textures, one run each):
-
-| Setup | Held-out loss | Without name | Steps run (best) |
-| --- | --- | --- | --- |
-| Before | 0.362 | 0.203 | 7200 in 300 s (last) |
-| Word dropout + early stopping | 0.161 | 0.212 | 4000 in 159 s (2400) |
-| + zero-initialized branches | 0.157 | 0.212 | 4000 (2400) |
-| + 8981 mod textures | 0.140 | 0.195 | 7373 in 300 s (last, still improving) |
-
-Known textures come out less exact in exchange: pixel error 0.031 on training names with zero-init and 0.050 with mods, against 0.003 before. With mods the model sees the game's textures in only 16% of the batches, so it needs a longer budget: the wizard gives a mods run 15 minutes, and early stopping ends it around 11 minutes (16400 steps, validation loss 0.114 against 0.133 at 5 minutes).
-
-Without word dropout, giving the name of an unseen texture makes the prediction worse than giving no name at all: the name points to a memorized texture. On the old setup, zero-initialized branches (0.381 against 0.367) and weight decay 0.05 (0.362) brought no measurable gain. On the current one zero-init gains 2.5%, close to the noise between two seeds. Horizontal flips of block textures lowered the held-out loss to 0.301 but made the model draw known textures mirrored (8x the pixel error on training names), since nothing tells it whether a sample was flipped.
+`uv run pyrefly check` runs the strict type check.
