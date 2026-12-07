@@ -14,6 +14,8 @@ uv run main.py        # 1: extract the textures from your Minecraft jar, 4: down
 uv run inference.py   # type a name ("emerald_sword"), get 8 variants in ./generated
 ```
 
+**Live site.** `uv run serve.py` loads the model behind a small API, and `cd showcase && bun install && bun run dev` opens a page that redraws 4 item and 4 block variants as you type: 200 ms of debounce, then about 55 ms per request. The `showcase` task in `.vscode/tasks.json` starts both. Click a texture to download its 16x16 PNG.
+
 Requirements: an NVIDIA GPU, and Minecraft installed on Windows (extraction reads `%APPDATA%/.minecraft/versions/<version>/<version>.jar`). The `triton-windows` wheel lets `torch.compile` fuse the kernels; without Triton the model runs eagerly.
 
 Training writes `output/model.pt` (the best checkpoint) and `output/previews/evolution.png`, one row of tracked textures per preview, so you can watch them sharpen. In a terminal it also draws the samples live with half-block characters.
@@ -26,7 +28,7 @@ The catch: with 1900 textures, a full name is almost a unique key, and the easy 
 
 - **Word dropout.** During training each word except `item`/`block` disappears 15% of the time, so "diamond" has to mean something on its own.
 - **Early stopping.** 5% of the game's textures are held out. The loss on them bottoms out long before the training loss does, so the trainer keeps the best checkpoint and stops after 1500 steps without improvement.
-- **More data.** 26 vanilla-style mods add 8981 textures and grow the vocabulary from about 720 to about 2100 words.
+- **More data.** 26 vanilla-style mods add about 8800 textures and grow the vocabulary from about 720 to about 2100 words.
 
 Measured on 100 textures held out of training, with a 5 minute cap and one run each:
 
@@ -47,7 +49,9 @@ The price is fidelity on the textures it trained on: drawing a known name back, 
 - Textures the game colors at render time ship gray in the jar (grass, leaves, redstone dust, water, leather, potions...). Extraction bakes in their default color, read from the jar's own data: item tint definitions, the grass colormap, and a short table checked against the game code for blocks without a tinted item.
 - Anything that isn't a whole block or item is skipped: mining cracks, debug textures, overlay layers, open bundle pieces, and 144 clock, compass and light frames that would make those items 7% of the dataset.
 
-**Mod textures** (menu option 4). Downloads the latest release of Create, Quark, Farmer's Delight, Blockus, Biomes O' Plenty and 21 others from Modrinth, and keeps their 16x16 block and item textures. Gray textures of tinted families are dropped, since mods ship them gray too, and so are the 43 that are pixel copies of a game texture. Many of these mods are All Rights Reserved and Supplementaries forbids AI training, so this is for local use only.
+**Mod textures** (menu option 4). Downloads the latest release of Create, Quark, Farmer's Delight, Blockus, Biomes O' Plenty and 21 others from Modrinth, and keeps their 16x16 block and item textures. Gray textures of tinted families are dropped, since mods ship them gray too. Many of these mods are All Rights Reserved and Supplementaries forbids AI training, so this is for local use only.
+
+**Duplicates.** Loading keeps a single copy of textures identical pixel for pixel, transparency ignored, and drops empty ones: 15 in the game (`obsidian` and `enchanting_table_bottom` are the same image) and 188 in the mods, copies of game textures included (17 `firefly_bottle` colors are the same drawing). The game's copy wins over a mod's, then the shortest name. That leaves 1909 game textures and 8836 mod textures.
 
 ## How it works
 
@@ -92,6 +96,8 @@ The first three were measured with attention at full resolution too. Batch 256 o
 | `main.py` | Dataset loading, the graphed trainer with validation and early stopping, the menu. |
 | `model.py` | `FlowUNet`, the word `Vocab`, the graphed `Sampler`. |
 | `inference.py` | Interactive generation from `output/model.pt`. |
+| `serve.py` | Generation API for the live site, standard library only. |
+| `showcase/` | The live site: Vite, TypeScript, no framework. |
 | `preview.py` | PNG conversion, sheets, terminal rendering. |
 
 `uv run pyrefly check` runs the strict type check.
