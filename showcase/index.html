@@ -1,0 +1,41 @@
+<!doctype html>
+<html lang="fr">
+  <head>
+    <meta charset="UTF-8" />
+    <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+    <title>mc-texture-flow</title>
+    <link rel="stylesheet" href="/src/style.css" />
+  </head>
+  <body>
+    <main>
+      <header>
+        <h1>mc-texture-flow</h1>
+        <p>Tape un nom, le modèle dessine la texture en direct.</p>
+      </header>
+
+      <input id="name" type="text" spellcheck="false" autocomplete="off" placeholder="emerald_sword" autofocus />
+
+      <div class="controls">
+        <label>Guidance <input id="guidance" type="range" min="1" max="6" step="0.5" value="3" /> <output id="guidance-value">3</output></label>
+        <button id="reroll" type="button">Autres variantes</button>
+        <span id="status"></span>
+      </div>
+
+      <p id="unknown" hidden></p>
+
+      <section>
+        <h2>item</h2>
+        <div class="row" id="item"></div>
+        <h2>block</h2>
+        <div class="row" id="block"></div>
+      </section>
+
+      <footer>
+        <p>Essaie :</p>
+        <div id="examples"></div>
+        <p class="hint">Clique une texture pour télécharger le PNG 16x16.</p>
+      </footer>
+    </main>
+    <script type="module" src="/src/main.ts"></script>
+  </body>
+</html>

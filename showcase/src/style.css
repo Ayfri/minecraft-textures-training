@@ -1,0 +1,151 @@
+:root {
+  color-scheme: dark;
+  --bg: #17181c;
+  --panel: #22242a;
+  --line: #34363e;
+  --text: #e6e6e6;
+  --muted: #8b8d96;
+  --accent: #5fbf62;
+  font-family: ui-monospace, "Cascadia Code", "JetBrains Mono", monospace;
+}
+
+* {
+  box-sizing: border-box;
+}
+
+body {
+  margin: 0;
+  min-height: 100vh;
+  background: var(--bg);
+  color: var(--text);
+}
+
+main {
+  max-width: 760px;
+  margin: 0 auto;
+  padding: 48px 20px;
+}
+
+h1 {
+  margin: 0;
+  font-size: 28px;
+  color: var(--accent);
+}
+
+header p,
+footer p {
+  color: var(--muted);
+}
+
+#name {
+  width: 100%;
+  margin: 24px 0 12px;
+  padding: 14px 16px;
+  border: 2px solid var(--line);
+  border-radius: 6px;
+  background: var(--panel);
+  color: var(--text);
+  font: inherit;
+  font-size: 22px;
+  outline: none;
+}
+
+#name:focus {
+  border-color: var(--accent);
+}
+
+.controls {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 16px;
+  color: var(--muted);
+  font-size: 14px;
+}
+
+.controls label {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+}
+
+button {
+  padding: 6px 12px;
+  border: 1px solid var(--line);
+  border-radius: 4px;
+  background: var(--panel);
+  color: var(--text);
+  font: inherit;
+  font-size: 13px;
+  cursor: pointer;
+}
+
+button:hover {
+  border-color: var(--accent);
+}
+
+#status {
+  margin-left: auto;
+}
+
+#status.error {
+  color: #e06c6c;
+}
+
+#unknown {
+  color: #d9b25b;
+  font-size: 14px;
+}
+
+h2 {
+  margin: 28px 0 10px;
+  color: var(--muted);
+  font-size: 13px;
+  font-weight: normal;
+  text-transform: uppercase;
+  letter-spacing: 0.1em;
+}
+
+.row {
+  display: grid;
+  grid-template-columns: repeat(4, 1fr);
+  gap: 12px;
+}
+
+/* Damier sous les tuiles : la transparence des items reste visible. */
+.row a {
+  display: block;
+  aspect-ratio: 1;
+  border: 1px solid var(--line);
+  border-radius: 4px;
+  background: repeating-conic-gradient(#2a2c33 0% 25%, #24262c 0% 50%) 50% / 25% 25%;
+}
+
+.row a:hover {
+  border-color: var(--accent);
+}
+
+.row img {
+  display: block;
+  width: 100%;
+  height: 100%;
+  image-rendering: pixelated;
+}
+
+.row img:not([src]) {
+  visibility: hidden;
+}
+
+footer {
+  margin-top: 36px;
+}
+
+#examples {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 8px;
+}
+
+.hint {
+  font-size: 13px;
+}

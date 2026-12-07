@@ -15,4 +15,5 @@ output_lora
 output
 .env
 .cache
+.vscode
 generated
