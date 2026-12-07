@@ -106,21 +106,25 @@ def load_dataset(config: TrainerConfig, console: Console) -> tuple[Tensor, list[
 
     # Les doublons au pixel près (transparence ignorée) gonflent le poids d'une image et peuvent faire fuir une texture de validation dans
     # l'entraînement : 12 dans le jeu (obsidian = enchanting_table_bottom), 190 dans les mods (17 firefly_bottle de couleurs identiques).
-    # Une seule copie reste : celle du jeu avant celle d'un mod, puis le nom le plus court, le plus général. Une texture vide n'apprend rien.
+    # Une seule copie reste : celle du jeu avant celle d'un mod, puis le nom le plus court, le plus général. Une texture vide de fichier
+    # (clutter:block/empty...) n'apprend rien, seule l'air ajoutée plus bas représente le vide.
     groups: dict[bytes, list[int]] = {}
     for i, image in enumerate(images):
         if image[..., 3].any():
             groups.setdefault(np.where(image[..., 3:] > 0, image, 0).tobytes(), []).append(i)
     keep = sorted(min(group, key=lambda i: (i >= vanilla, len(paths[i].stem))) for group in groups.values())
     vanilla = sum(1 for i in keep if i < vanilla)
-    images, paths = [images[i] for i in keep], [paths[i] for i in keep]
+    images = [images[i] for i in keep] + [np.zeros((size, size, 4), dtype=np.uint8)]
+    # Le jeu n'a pas de fichier pour l'air : une texture vide nommée "air" apprend au modèle ce que veut dire "rien". Placée après les textures
+    # du jeu, elle n'est jamais tirée en validation.
+    texts = [Vocab.split(paths[i].parent.name, paths[i].stem) for i in keep] + [Vocab.split("block", "air")]
 
     pixels = torch.from_numpy(np.stack(images)).permute(0, 3, 1, 2).float() / 127.5 - 1.0
     # L'alpha est binaire (un pixel est présent ou non), et la couleur d'un pixel transparent est du bruit dans les PNG : on la neutralise.
     opaque = (pixels[:, 3:] > 0).float()
     pixels = torch.cat([pixels[:, :3] * opaque, opaque * 2 - 1], dim=1)
 
-    return pixels, [Vocab.split(p.parent.name, p.stem) for p in paths], vanilla
+    return pixels, texts, vanilla
 
 class FlowTrainer:
     """
