@@ -1,0 +1,15 @@
+site-package-path = [
+    "."
+]
+project-excludes = [
+    "textures"
+]
+python-platform = "win32"
+python-version = "3.14.10"
+infer-with-first-use = true
+
+
+[errors]
+missing-import = "error"
+missing-source = "error"
+missing-override-decorator = "error"
