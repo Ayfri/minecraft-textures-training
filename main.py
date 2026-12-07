@@ -31,7 +31,6 @@ PREVIEW_PROMPTS = [
     ("item", "diamond_sword"), ("item", "golden_apple"), ("item", "emerald_pickaxe"),
     ("block", "diamond_ore"), ("block", "oak_planks"), ("block", "grass_block_side"),
 ]
-PREVIEW_STEPS = 16
 
 def timed_logger() -> logging.Logger:
     logger = logging.getLogger("mc-flow")
@@ -142,7 +141,7 @@ class FlowTrainer:
 
         with self.console.status("Compilation et capture des graphs (la première fois seulement, ensuite le cache d'inductor sert)..."):
             self.capture()
-            self.sampler = Sampler(self.ema, len(PREVIEW_PROMPTS), steps=PREVIEW_STEPS)
+            self.sampler = Sampler(self.ema, len(PREVIEW_PROMPTS))
 
     def capture(self):
         """Les trois premiers steps tournent sur un stream annexe (alloue les gradients, compile), le quatrième est capturé."""
