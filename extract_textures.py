@@ -4,10 +4,12 @@
 
 import io
 import json
+import math
 import os
 import re
 import zipfile
 from concurrent.futures import ThreadPoolExecutor
+from dataclasses import dataclass
 from pathlib import Path
 from typing import cast
 from urllib.request import Request, urlopen
@@ -21,6 +23,7 @@ from rich.prompt import Prompt
 from rich.table import Table
 
 TEXTURES_ROOT = "assets/minecraft/textures/"
+GAME_VERSIONS = Path(os.environ.get("APPDATA", "")) / ".minecraft" / "versions"
 WORKERS = os.cpu_count() or 1
 MODS_DIR = Path("./mods")
 MOD_TEXTURES = MODS_DIR / "textures"
@@ -73,6 +76,175 @@ def first_frame(png: bytes, width: int | None, height: int | None) -> bytes:
         img.crop((0, 0, frame_w, frame_h)).save(out, "PNG")
         return out.getvalue()
 
+type Rect = tuple[float, float, float, float]
+FULL: Rect = (0.0, 0.0, 16.0, 16.0)
+MODEL_FILE = re.compile(r"assets/([a-z0-9_.-]+)/models/(.+)\.json")
+# Une texture dont aucun usage ne couvre au moins cette part de ses pixels visibles est une planche d'UV, pas un dessin entier (voir `is_uv_sheet`).
+SHEET_COVERAGE = 0.6
+
+def qualified(ref: str) -> str:
+    """Identifiant avec namespace : "block/stone" et "minecraft:block/stone" désignent la même ressource."""
+    return ref if ":" in ref else f"minecraft:{ref}"
+
+def texture_entry(texture: str) -> str:
+    namespace, path = qualified(texture).split(":", 1)
+    return f"assets/{namespace}/textures/{path}.png"
+
+def default_uv(direction: str, start: list[float], end: list[float]) -> Rect:
+    """UV d'une face sans "uv" explicite, déduite des bornes de l'élément comme le fait le jeu (BlockElement)."""
+    (x1, y1, z1), (x2, y2, z2) = start, end
+    match direction:
+        case "down": return x1, 16 - z2, x2, 16 - z1
+        case "up": return x1, z1, x2, z2
+        case "north": return 16 - x2, 16 - y2, 16 - x1, 16 - y1
+        case "south": return x1, 16 - y2, x2, 16 - y1
+        case "west": return z1, 16 - y2, z2, 16 - y1
+        case _: return 16 - z2, 16 - y2, 16 - z1, 16 - y1
+
+@dataclass(frozen=True)
+class Use:
+    """
+    Une texture posée par un modèle : sur une face (sa zone d'UV) ou comme calque d'un item "generated" (toute la texture). `natural` dit
+    si la zone correspond à la position de la face dans le bloc : les faces naturelles d'éléments voisins recomposent le dessin d'origine.
+    """
+    texture: str
+    tint: int | None
+    rect: Rect
+    natural: bool
+
+class Models:
+    """
+    Les modèles de blocs et d'items de plusieurs jars, par identifiant ("create:block/brass_casing"). Le premier jar qui fournit un modèle gagne :
+    avec le mod en premier et le jeu ensuite, les parents d'un mod ("minecraft:block/cube_all") sont trouvés dans le jar du jeu.
+    """
+
+    def __init__(self, jars: list[zipfile.ZipFile]):
+        self.entries: dict[str, tuple[zipfile.ZipFile, str]] = {}
+        for jar in jars:
+            for name in jar.namelist():
+                if match := MODEL_FILE.fullmatch(name):
+                    self.entries.setdefault(f"{match[1]}:{match[2]}", (jar, name))
+        self.chains: dict[str, list[dict[str, object]]] = {}
+
+    def chain(self, ref: str) -> list[dict[str, object]]:
+        """Le modèle puis ses parents. Un parent sans fichier ("builtin/generated", un mod absent) termine la chaîne, comme un JSON invalide de mod."""
+        ref = qualified(ref)
+        if ref not in self.chains:
+            self.chains[ref] = []
+            if entry := self.entries.get(ref):
+                try:
+                    model = cast(dict[str, object], json.loads(entry[0].read(entry[1])))
+                except (json.JSONDecodeError, UnicodeDecodeError):
+                    return []
+                parent = model.get("parent")
+                self.chains[ref] = [model, *(self.chain(parent) if isinstance(parent, str) else [])]
+        return self.chains[ref]
+
+    def uses(self, ref: str) -> list[Use]:
+        chain = self.chain(ref)
+        textures: dict[str, object] = {}
+        for model in reversed(chain):
+            textures.update(cast(dict[str, object], model.get("textures", {})))
+
+        def resolve(value: object) -> str | None:
+            """Une texture est un chemin, une référence "#nom" ou, dans les modèles récents, un objet {"sprite": chemin, ...}."""
+            for _ in range(16):
+                value = value.get("sprite") if isinstance(value, dict) else value
+                if not isinstance(value, str) or not value:
+                    return None
+                if not value.startswith("#"):
+                    return qualified(value)
+                value = textures.get(value[1:])
+            return None
+
+        elements = next((cast(list[dict[str, object]], m["elements"]) for m in chain if "elements" in m), None)
+        if elements is None:
+            layers = ((int(key.removeprefix("layer")), resolve(value)) for key, value in textures.items() if re.fullmatch(r"layer\d+", key))
+            return [Use(texture, index, FULL, True) for index, texture in layers if texture]
+        out: list[Use] = []
+        for element in elements:
+            start, end = cast(list[float], element.get("from", [0, 0, 0])), cast(list[float], element.get("to", [16, 16, 16]))
+            for direction, face in cast(dict[str, dict[str, object]], element.get("faces", {})).items():
+                if texture := resolve(face.get("texture")):
+                    natural = normalized(default_uv(direction, start, end))
+                    rect = normalized(cast(Rect, tuple(cast(list[float], face["uv"])))) if face.get("uv") else natural
+                    out.append(Use(texture, cast(int | None, face.get("tintindex")), rect, rect == natural))
+        return out
+
+    def uses_by_texture(self, namespaces: set[str]) -> dict[str, list[Use]]:
+        """Entrée de jar de chaque texture -> tous ses usages par les modèles de ces namespaces."""
+        out: dict[str, list[Use]] = {}
+        for ref in (r for r in self.entries if r.split(":", 1)[0] in namespaces):
+            for use in self.uses(ref):
+                out.setdefault(texture_entry(use.texture), []).append(use)
+        return out
+
+def normalized(rect: Rect) -> Rect:
+    """Zone d'UV rangée (une UV inversée retourne la texture sans changer la zone lue) et ramenée dans la texture."""
+    u1, v1, u2, v2 = (min(max(c, 0.0), 16.0) for c in rect)
+    return min(u1, u2), min(v1, v2), max(u1, u2), max(v1, v2)
+
+def visible_pixels(png: bytes) -> np.ndarray:
+    with Image.open(io.BytesIO(png)) as img:
+        return np.asarray(img.convert("RGBA"))[..., 3] > 0
+
+def coverage(visible: np.ndarray, uses: list[Use]) -> float | None:
+    """
+    Part des pixels visibles que les usages de la texture montrent d'un seul tenant, None sans usage connu ou sans pixel visible.
+    Les zones naturelles s'additionnent (elles recomposent le dessin), une zone réaffectée par une UV explicite compte seule.
+    """
+    total = int(visible.sum())
+    if not uses or not total:
+        return None
+    scale = visible.shape[1] / 16
+    natural = np.zeros_like(visible)
+    best = 0
+    for use in uses:
+        u1, v1, u2, v2 = use.rect
+        window = np.zeros_like(visible)
+        window[int(v1 * scale):math.ceil(v2 * scale), int(u1 * scale):math.ceil(u2 * scale)] = True
+        if use.natural:
+            natural |= window
+        else:
+            best = max(best, int((visible & window).sum()))
+    return max(best, int((visible & natural).sum())) / total
+
+def pieces(visible: np.ndarray) -> int:
+    """
+    Nombre de morceaux séparés par de la transparence, ceux de moins de 3 pixels ignorés comme du bruit. Les voisins sont 4-connexes :
+    en 8-connexité, les pièces d'une planche qui se touchent par un coin (maillons de chaîne, œufs de tortue) ne feraient qu'un morceau.
+    """
+    seen = np.zeros_like(visible)
+    height, width = visible.shape
+    count = 0
+    for y0, x0 in zip(*np.nonzero(visible), strict=True):
+        if seen[y0, x0]:
+            continue
+        stack, size = [(int(y0), int(x0))], 0
+        seen[y0, x0] = True
+        while stack:
+            y, x = stack.pop()
+            size += 1
+            for ny, nx in ((y - 1, x), (y + 1, x), (y, x - 1), (y, x + 1)):
+                if 0 <= ny < height and 0 <= nx < width and visible[ny, nx] and not seen[ny, nx]:
+                    seen[ny, nx] = True
+                    stack.append((ny, nx))
+        count += size >= 3
+    return count
+
+def is_uv_sheet(png: bytes, uses: list[Use]) -> bool:
+    """
+    Planche d'UV (lanterne, chaîne, panneau, pièces de machines de mods) : le modèle en réaffecte des morceaux face par face, et aucun usage
+    ne montre l'essentiel du dessin. Un dessin entier découpé entre plusieurs éléments (dessus de chaudron, bibliothèque) se recompose par
+    ses zones naturelles et reste. Sans UV réaffectée, il faut en plus plusieurs morceaux séparés ou une texture presque vide (bougie de
+    2x6 pixels) : la lave et l'eau, vues seulement au centre d'un chaudron, restent.
+    """
+    visible = visible_pixels(png)
+    share = coverage(visible, uses)
+    if share is None or share >= SHEET_COVERAGE:
+        return False
+    return any(not use.natural for use in uses) or pieces(visible) >= 2 or bool(visible.mean() < 0.1)
+
 class Tints:
     """
     Couleur par défaut des textures en niveaux de gris que le jeu colore au rendu (herbe, feuilles, redstone, cuir...).
@@ -84,65 +256,28 @@ class Tints:
 
     def __init__(self, jar: zipfile.ZipFile):
         self.jar = jar
+        self.models = Models([jar])
         with Image.open(io.BytesIO(jar.read(f"{TEXTURES_ROOT}colormap/grass.png"))) as img:
             self.grass_map = img.convert("RGB")
-        self.models: dict[str, list[dict[str, object]]] = {}
 
     def grass(self, temperature: float, downfall: float) -> int:
         """ColorMapColorUtil.get du jeu : la colormap est lue en (1 - température, 1 - pluie * température)."""
         r, g, b = cast(tuple[int, int, int], self.grass_map.getpixel((int((1 - temperature) * 255), int((1 - downfall * temperature) * 255))))
         return r << 16 | g << 8 | b
 
-    def chain(self, name: str) -> list[dict[str, object]]:
-        """Le modèle puis ses parents, jusqu'au modèle racine (les "builtin/" n'ont pas de fichier)."""
-        if name not in self.models:
-            model = json.loads(self.jar.read(f"assets/minecraft/models/{name}.json"))
-            parent = cast(str, model.get("parent", "")).removeprefix("minecraft:")
-            self.models[name] = [model, *(self.chain(parent) if parent and not parent.startswith("builtin/") else [])]
-        return self.models[name]
-
-    def tinted(self, name: str) -> dict[int, set[str]]:
-        """Textures de chaque tintindex du modèle. Un item "generated" sans éléments teinte son layerN avec le tintindex N."""
-        chain = self.chain(name)
-        textures: dict[str, str | dict[str, str]] = {}
-        for model in reversed(chain):
-            textures.update(cast(dict[str, str | dict[str, str]], model.get("textures", {})))
-
-        def resolve(ref: str | dict[str, str]) -> str:
-            """Une texture est un chemin, une référence "#nom" ou, dans les modèles récents, un objet {"sprite": chemin, ...}."""
-            while True:
-                ref = ref["sprite"] if isinstance(ref, dict) else ref
-                if not ref.startswith("#"):
-                    return ref.removeprefix("minecraft:")
-                ref = textures.get(ref[1:], "")
-
-        elements = next((cast(list[dict[str, dict[str, dict[str, object]]]], m["elements"]) for m in chain if "elements" in m), None)
-        out: dict[int, set[str]] = {}
-        if elements is None:
-            for key, ref in textures.items():
-                if key.startswith("layer"):
-                    out.setdefault(int(key.removeprefix("layer")), set()).add(resolve(ref))
-            return out
-        for element in elements:
-            for face in element.get("faces", {}).values():
-                if "tintindex" in face:
-                    out.setdefault(cast(int, face["tintindex"]), set()).add(resolve(cast(str | dict[str, str], face["texture"])))
-        return out
-
     def colors(self) -> dict[str, int]:
-        """Texture ("block/oak_leaves") -> couleur RGB 0xRRGGBB."""
-        out = dict(BLOCK_TINTS)
+        """Entrée de jar de la texture -> couleur RGB 0xRRGGBB."""
+        out = {texture_entry(texture): color for texture, color in BLOCK_TINTS.items()}
         for path in (n for n in self.jar.namelist() if n.startswith("assets/minecraft/items/") and n.endswith(".json")):
             for model, tints in item_models(json.loads(self.jar.read(path))):
-                for index, textures in self.tinted(model).items():
-                    if index >= len(tints):
+                for use in self.models.uses(model):
+                    if use.tint is None or use.tint >= len(tints):
                         continue
-                    tint = tints[index]
+                    tint = tints[use.tint]
                     color = self.grass(cast(float, tint["temperature"]), cast(float, tint["downfall"])) | 0xFF000000 if tint["type"] == "minecraft:grass" else cast(int, tint.get("value", tint.get("default")))
                     # Alpha nul : le calque est invisible tant qu'il n'est pas teint (ex : la teinture par défaut de l'armure de loup).
                     if color >> 24 & 0xFF:
-                        for texture in textures:
-                            out.setdefault(texture, color & 0xFFFFFF)
+                        out.setdefault(texture_entry(use.texture), color & 0xFFFFFF)
         return out
 
 def item_models(node: object) -> list[tuple[str, list[dict[str, object]]]]:
@@ -154,7 +289,7 @@ def item_models(node: object) -> list[tuple[str, list[dict[str, object]]]]:
     node = cast(dict[str, object], node)
     found = [found for child in node.values() for found in item_models(child)]
     if node.get("type") == "minecraft:model" and "tints" in node:
-        found.append((cast(str, node["model"]).removeprefix("minecraft:"), cast(list[dict[str, object]], node["tints"])))
+        found.append((cast(str, node["model"]), cast(list[dict[str, object]], node["tints"])))
     return found
 
 def tint(png: bytes, color: int) -> bytes:
@@ -176,14 +311,17 @@ def is_gray_tinted(png: bytes, name: str) -> bool:
     rgb = rgba[..., :3][rgba[..., 3] > 0]
     return len(rgb) > 0 and float((rgb.max(axis=1) - rgb.min(axis=1)).mean()) < 4
 
-def extract_jar(jar: zipfile.ZipFile, targets: dict[str, Path], colors: dict[str, int], mod: bool) -> tuple[int, int, int]:
+def extract_jar(
+    jar: zipfile.ZipFile, targets: dict[str, Path], colors: dict[str, int], uses: dict[str, list[Use]], mod: bool,
+) -> tuple[int, int, int]:
     """
     Écrit chaque texture du jar (clé de `targets`) vers son chemin et renvoie (textures écrites, dont animées, dont teintes).
 
     Les textures animées sont réduites à leur première frame : garder toutes les frames sur-représenterait
     ces textures dans le dataset et pousserait le modèle à les sur-apprendre. Les .mcmeta ne sont pas écrits.
-    `colors` multiplie une texture par sa couleur (voir `Tints`). Pour un mod (`mod`), seules les frames 16x16 sont gardées
-    (pas de textures HD) et les textures grises des familles teintées sont écartées (`is_gray_tinted`).
+    `colors` multiplie une texture par sa couleur (voir `Tints`). Les planches d'UV sont écartées d'après leurs `uses` (`is_uv_sheet`).
+    Pour un mod (`mod`), seules les frames 16x16 sont gardées (pas de textures HD) et les textures grises des familles teintées
+    sont écartées (`is_gray_tinted`).
     """
     mcmetas = {n for n in jar.namelist() if n.endswith(".mcmeta")}
 
@@ -205,6 +343,8 @@ def extract_jar(jar: zipfile.ZipFile, targets: dict[str, Path], colors: dict[str
             animation = json.loads(jar.read(f"{name}.mcmeta")).get("animation")
         if animation is not None:
             data = first_frame(data, animation.get("width"), animation.get("height"))
+        if is_uv_sheet(data, uses.get(name, [])):
+            return False, False, False
         color = colors.get(name)
         if color is not None:
             data = tint(data, color)
@@ -228,8 +368,8 @@ def extract_version(jar_path: Path, output_dir: Path, clean_only: bool) -> tuple
             n: output_dir / n.removeprefix(TEXTURES_ROOT) for n in jar.namelist()
             if n.startswith(prefixes) and not n.endswith(("/", ".mcmeta")) and not (clean_only and INTERNAL.fullmatch(Path(n).stem))
         }
-        colors = {f"{TEXTURES_ROOT}{texture}.png": color for texture, color in Tints(jar).colors().items()}
-        return extract_jar(jar, targets, colors, mod=False)
+        uses = Models([jar]).uses_by_texture({"minecraft"}) if clean_only else {}
+        return extract_jar(jar, targets, Tints(jar).colors(), uses, mod=False)
 
 def download_mods(slugs: list[str], folder: Path) -> list[Path]:
     """
@@ -258,44 +398,51 @@ def download_mods(slugs: list[str], folder: Path) -> list[Path]:
     with ThreadPoolExecutor(8) as pool:
         return list(pool.map(fetch, slugs))
 
-def extract_mods(jars: list[Path], output_dir: Path) -> int:
+def extract_mods(jars: list[Path], game_jar: Path, output_dir: Path) -> int:
     """
     Extrait les textures block/item 16x16 de chaque mod dans output_dir/<namespace>/{block,item} et renvoie leur nombre.
-    Le namespace "minecraft" d'un mod ne contient que des remplacements de textures du jeu : il est ignoré.
+    Le namespace "minecraft" d'un mod ne contient que des remplacements de textures du jeu : il est ignoré. Le jar du jeu fournit
+    les modèles parents des mods ("minecraft:block/cube_all"), sans lesquels leurs planches d'UV ne seraient pas reconnues.
     """
     total = 0
-    for jar_path in jars:
-        with zipfile.ZipFile(jar_path) as jar:
-            targets: dict[str, Path] = {}
-            for name in jar.namelist():
-                match = MOD_TEXTURE.fullmatch(name)
-                if match and match[1] != "minecraft" and not INTERNAL.fullmatch(match[3]):
-                    targets[name] = output_dir / match[1] / match[2] / f"{match[3]}.png"
-            total += extract_jar(jar, targets, {}, mod=True)[0]
+    with zipfile.ZipFile(game_jar) as game:
+        for jar_path in jars:
+            with zipfile.ZipFile(jar_path) as jar:
+                targets: dict[str, Path] = {}
+                for name in jar.namelist():
+                    match = MOD_TEXTURE.fullmatch(name)
+                    if match and match[1] != "minecraft" and not INTERNAL.fullmatch(match[3]):
+                        targets[name] = output_dir / match[1] / match[2] / f"{match[3]}.png"
+                uses = Models([jar, game]).uses_by_texture({name.split("/")[1] for name in targets})
+                total += extract_jar(jar, targets, {}, uses, mod=True)[0]
     return total
+
+def installed_versions() -> list[str]:
+    """Versions du jeu avec leur jar, la plus récente d'abord. Tri naturel (26.3 > 26.2 > 1.21.11) avec les releases avant les snapshots."""
+    if not GAME_VERSIONS.exists():
+        return []
+    return sorted((d.name for d in GAME_VERSIONS.iterdir() if (d / f"{d.name}.jar").exists()), key=version_key, reverse=True)
+
+def game_jar(version: str) -> Path:
+    return GAME_VERSIONS / version / f"{version}.jar"
 
 def extract_mod_textures() -> None:
     console = Console()
+    versions = installed_versions()
+    if not versions:
+        console.print("[red]✖ Aucune version du jeu installée : ses modèles servent de parents à ceux des mods.[/red]")
+        return
     console.print(f"[bold green]Téléchargement de {len(VANILLA_LIKE_MODS)} mods depuis Modrinth...[/bold green]")
     jars = download_mods(VANILLA_LIKE_MODS, MODS_DIR / "jars")
-    total = extract_mods(jars, MOD_TEXTURES)
+    total = extract_mods(jars, game_jar(versions[0]), MOD_TEXTURES)
     console.print(f"\n[bold green]✔ Terminé ![/bold green] {total} textures de mods dans : [yellow]{MOD_TEXTURES.absolute()}[/yellow]")
 
 def extract_mc_textures() -> None:
     console = Console()
-
-    mc_path = Path(os.environ["APPDATA"]) / ".minecraft" / "versions"
-
-    if not mc_path.exists():
-        console.print("[red]✖ Dossier .minecraft introuvable. Vérifie ton install.[/red]")
-        return
-
-    versions = [d.name for d in mc_path.iterdir() if d.is_dir() and (d / f"{d.name}.jar").exists()]
-    # Tri naturel (26.3 > 26.2 > 1.21.11) avec les releases avant les snapshots, sinon le tri alphabétique met "survivaltest" en tête.
-    versions.sort(key=version_key, reverse=True)
+    versions = installed_versions()
 
     if not versions:
-        console.print("[yellow]⚠ Aucune version avec un .jar n'a été trouvée.[/yellow]")
+        console.print(f"[yellow]⚠ Aucune version avec un .jar dans {GAME_VERSIONS}.[/yellow]")
         return
 
     if len(versions) > 15:
@@ -322,7 +469,7 @@ def extract_mc_textures() -> None:
 
     output_dir = Path("./textures") / choice
     console.print(f"[bold green]Extraction des textures de {choice}...[/bold green]")
-    total, animated, tinted = extract_version(mc_path / choice / f"{choice}.jar", output_dir, clean_only)
+    total, animated, tinted = extract_version(game_jar(choice), output_dir, clean_only)
 
     console.print(
         f"\n[bold green]✔ Terminé ![/bold green] {total} textures dont {animated} animées (première frame seulement) et {tinted} recolorées "
