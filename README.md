@@ -28,7 +28,7 @@ The catch: with 1900 textures, a full name is almost a unique key, and the easy 
 
 - **Word dropout.** During training each word except `item`/`block` disappears 15% of the time, so "diamond" has to mean something on its own.
 - **Early stopping.** 5% of the game's textures are held out. The loss on them bottoms out long before the training loss does, so the trainer keeps the best checkpoint and stops after 1500 steps without improvement.
-- **More data.** 26 vanilla-style mods add about 8800 textures and grow the vocabulary from about 720 to about 2100 words.
+- **More data.** 26 vanilla-style mods add about 8300 textures and grow the vocabulary from about 720 to about 2100 words.
 
 Measured on 100 textures held out of training, with a 5 minute cap and one run each:
 
@@ -43,15 +43,23 @@ The price is fidelity on the textures it trained on: drawing a known name back, 
 
 ## Data
 
-**Game textures.** Only `block/` and `item/`, about 1900 textures:
+**Game textures.** Only `block/` and `item/`, 1881 textures:
 
 - Animations keep their first frame.
-- Textures the game colors at render time ship gray in the jar (grass, leaves, redstone dust, water, leather, potions...). Extraction bakes in their default color, read from the jar's own data: item tint definitions, the grass colormap, and a short table checked against the game code for blocks without a tinted item.
-- Anything that isn't a whole block or item is skipped: mining cracks, debug textures, overlay layers, open bundle pieces, and 144 clock, compass and light frames that would make those items 7% of the dataset.
+- Textures the game colors at render time ship gray in the jar (grass, leaves, redstone dust, water, leather...). Extraction bakes in their default color, read from the jar's own data: item tint definitions, the grass colormap, and a short table checked against the game code for blocks without a tinted item.
+- Items drawn in several layers are written as the player sees them: a potion is its tinted liquid under the bottle, not an empty bottle, and leather armor gets its buttons back. That covers 11 items, found in the item models.
+- No `speed_potion` texture exists: the game tints one liquid with the effect's color. Extraction generates them from the 40 effect colors of the game code: the 20 brewable effects as potion, splash, lingering and tipped arrow (`speed_splash_potion`, `poison_tipped_arrow`...), the others as a plain potion, 100 textures in all.
+- Anything that isn't a whole block or item is skipped: mining cracks, debug textures, overlay and glow layers, particles, open bundle pieces, and 144 clock, compass and light frames that would make those items 7% of the dataset.
+- **UV sheets** are skipped too (137 textures). A lantern's texture isn't a lantern but its glass, roof and handle laid out side by side, and its model samples each piece for a different face. Reading the models, a texture is a sheet when no use shows most of it: either an explicit UV moves pieces around (lanterns, chains, signs), or it splits into separate pieces. A drawing that several elements cut along its own layout, like the top of a cauldron, adds back up and stays.
 
-**Mod textures** (menu option 4). Downloads the latest release of Create, Quark, Farmer's Delight, Blockus, Biomes O' Plenty and 21 others from Modrinth, and keeps their 16x16 block and item textures. Gray textures of tinted families are dropped, since mods ship them gray too. Many of these mods are All Rights Reserved and Supplementaries forbids AI training, so this is for local use only.
+**Mod textures** (menu option 4). Downloads the latest release of Create, Quark, Farmer's Delight, Blockus, Biomes O' Plenty and 21 others from Modrinth, and keeps their 16x16 block and item textures, 8491 of them. On top of the game's filters (with mod models resolved against the game's for their parents):
 
-**Duplicates.** Loading keeps a single copy of textures identical pixel for pixel, transparency ignored, and drops empty ones: 15 in the game (`obsidian` and `enchanting_table_bottom` are the same image) and 188 in the mods, copies of game textures included (17 `firefly_bottle` colors are the same drawing). The game's copy wins over a mod's, then the shortest name. That leaves 1909 game textures and 8836 mod textures.
+- Gray textures the mod tints in its code are dropped, since their color can't be read: a model face gives them a `tintindex`, they share the name of such a texture, or they belong to the item of a tinted block (`clover`, `prismarite`, leaf litters).
+- So are empty-slot icons, `null` placeholders (the magenta checkerboard), and numbered series of 10 or more near-identical states, of which only the first stays (49 Quark abacuses, 16 levels of a redstone illuminator).
+
+Many of these mods are All Rights Reserved and Supplementaries forbids AI training, so this is for local use only.
+
+**Duplicates.** Loading keeps a single copy of textures identical pixel for pixel, transparency ignored, and drops empty files: 14 in the game (`obsidian` and `enchanting_table_bottom` are the same image) and 153 in the mods, copies of game textures included (17 `firefly_bottle` colors are the same drawing). The game's copy wins over a mod's, then the shortest name. That leaves 1867 game textures and 8338 mod textures, plus one empty `block/air` so the model learns what nothing looks like.
 
 ## How it works
 
